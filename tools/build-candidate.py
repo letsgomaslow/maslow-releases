@@ -2,7 +2,11 @@
 """Build a review-only Hub candidate from exact source and recipe commits.
 
 No signing credentials are consumed. The optional Voice bundle is retained
-byte-for-byte from the authenticated 0.3.2 package, never rebuilt here.
+byte-for-byte from the authenticated 0.3.2 package, never rebuilt here. When
+the recipe commit carries pkgbuilds/maslow-hands, maslow-hands is built first
+from the maslow-os archive that recipe pins and the Hub carries it as its
+Hands bundle. Package releases (pkgver-pkgrel) come from the recipe and the
+built archives, never an assumed "-1".
 """
 from __future__ import annotations
 
@@ -22,6 +26,10 @@ from urllib.parse import urlsplit
 TRUST_SHA256 = "daacaa5aac138710a3950097b29a05abd3f69c9a8efad512321c45f3103d1ee4"
 VOICE_SOURCE_SHA256 = "7cbd9494df66526834a73bc390179c596f18db2e8125694c5b5ba24c1d9ed1ab"
 VOICE_PREFIX = "usr/share/maslow-hub/voice/"
+HANDS_PREFIX = "usr/share/maslow-hub/hands/"
+HANDS_RECIPE = "pkgbuilds/maslow-hands"
+HANDS_REPOSITORY = "letsgomaslow/maslow-os"
+RELEASE = r"[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*"
 MAX_PACKAGE = 1024 ** 3
 
 
@@ -77,7 +85,7 @@ def download(url, output, limit):
          "--max-time", "900", "--max-filesize", str(limit), "--output", str(output), url], timeout=910)
 
 
-def export_checkout(checkout, sha, output, subpath=None):
+def export_checkout(checkout, sha, output, *subpaths):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise BuildError("source and recipe revisions must be full lowercase commit SHAs")
     head = run(["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -86,9 +94,7 @@ def export_checkout(checkout, sha, output, subpath=None):
         raise BuildError("checkout must be clean and at the exact requested revision")
     output.mkdir()
     with tempfile.TemporaryFile() as archive:
-        command = ["git", "-C", str(checkout), "archive", sha]
-        if subpath:
-            command.append(subpath)
+        command = ["git", "-C", str(checkout), "archive", sha, *subpaths]
         run(command, stdout=archive)
         archive.seek(0)
         with tarfile.open(fileobj=archive) as source:
@@ -97,8 +103,8 @@ def export_checkout(checkout, sha, output, subpath=None):
             source.extractall(output, filter="data")
 
 
-def voice_files(package):
-    """Read only regular Voice members; never extract arbitrary package paths."""
+def payload_files(package, prefix, label):
+    """Read only regular members under prefix; never extract arbitrary package paths."""
     files = {}
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(["zstd", "-dc", str(package)], stdout=subprocess.PIPE, stderr=errors)
@@ -112,18 +118,18 @@ def voice_files(package):
                     path = PurePosixPath(raw)
                     if path.is_absolute() or ".." in path.parts:
                         raise BuildError("unsafe path in package")
-                    if not raw.startswith(VOICE_PREFIX):
+                    if not raw.startswith(prefix):
                         continue
-                    relative = raw[len(VOICE_PREFIX):]
+                    relative = raw[len(prefix):]
                     if member.isdir():
                         continue
                     if not member.isfile() or not relative or relative in files:
-                        raise BuildError("Voice payload must contain unique regular files")
+                        raise BuildError(f"{label} payload must contain unique regular files")
                     if relative != "manifest.json" and not re.fullmatch(r"packages/[a-z0-9._-]+\.pkg\.tar\.zst", relative):
-                        raise BuildError("unexpected Voice payload file")
+                        raise BuildError(f"unexpected {label} payload file")
                     total += member.size
                     if member.size > MAX_PACKAGE or total > 2 * MAX_PACKAGE:
-                        raise BuildError("Voice payload exceeds its size bound")
+                        raise BuildError(f"{label} payload exceeds its size bound")
                     stream = archive.extractfile(member)
                     files[relative] = stream.read()
             if process.wait(timeout=30):
@@ -134,21 +140,91 @@ def voice_files(package):
                 process.kill()
                 process.wait()
     if "manifest.json" not in files:
-        raise BuildError("package is missing the Voice bundle")
+        raise BuildError(f"package is missing the {label} bundle")
+    return files
+
+
+def check_bundle(files, names, label):
+    """The bundle manifest names exactly these packages and every byte matches it."""
     value = json.loads(files["manifest.json"])
     records = value.get("packages", [])
-    if value.get("schemaVersion") != 1 or len(records) != 3 or {item["name"] for item in records} != {"maslow-voice", "hermes-agent", "maslow-voice-local"}:
-        raise BuildError("Voice manifest must preserve all three reviewed packages")
+    if value.get("schemaVersion") != 1 or len(records) != len(names) or {item["name"] for item in records} != names:
+        raise BuildError(f"{label} manifest must preserve all reviewed packages")
     expected = {"manifest.json"}
     for record in records:
         filename = "packages/" + record["filename"]
         payload = files.get(filename, b"")
         if not payload or len(payload) != record["size"] or hashlib.sha256(payload).hexdigest() != record["sha256"]:
-            raise BuildError("Voice package bytes do not match its bundle manifest")
+            raise BuildError(f"{label} package bytes do not match its bundle manifest")
         expected.add(filename)
     if set(files) != expected:
-        raise BuildError("unexpected Voice bundle members")
+        raise BuildError(f"unexpected {label} bundle members")
     return files
+
+
+def voice_files(package):
+    return check_bundle(payload_files(package, VOICE_PREFIX, "Voice"), {"maslow-voice", "hermes-agent", "maslow-voice-local"}, "Voice")
+
+
+def hands_files(package):
+    return check_bundle(payload_files(package, HANDS_PREFIX, "Hands"), {"maslow-hands"}, "Hands")
+
+
+def recipe_field(text, name, pattern):
+    """One plain top-level assignment from a PKGBUILD, read as text and never sourced."""
+    values = re.findall(rf"^{name}=({pattern})$", text, flags=re.MULTILINE)
+    if len(values) != 1:
+        raise BuildError(f"recipe must set {name} exactly once")
+    return values[0]
+
+
+def recipe_release(pkgbuild, version):
+    """The pkgver-pkgrel the recipe builds for this source version.
+
+    pkgver() replaces pkgver from the source, and makepkg then resets pkgrel to
+    1; a stale recipe pkgver would silently publish a different release.
+    """
+    text = Path(pkgbuild).read_text()
+    pkgver = recipe_field(text, "pkgver", r"[0-9]+\.[0-9]+\.[0-9]+")
+    pkgrel = recipe_field(text, "pkgrel", r"[1-9][0-9]*")
+    if pkgver != version:
+        raise BuildError(f"recipe pkgver {pkgver} must equal the source version {version}")
+    return f"{pkgver}-{pkgrel}"
+
+
+def hands_pin(pkgbuild):
+    text = Path(pkgbuild).read_text()
+    return recipe_field(text, "_hands_commit", "[0-9a-f]{40}"), recipe_field(text, "_hands_archive_sha256", "[0-9a-f]{64}")
+
+
+def hands_archive(checkout, commit, expected, output):
+    """The exact reviewed maslow-os archive the recipe pins, made from the commit object.
+
+    The checkout's working tree is not read, so it need not be clean or at the commit.
+    """
+    found = subprocess.run(["git", "-C", str(checkout), "cat-file", "-t", f"{commit}^{{commit}}"], capture_output=True, text=True, timeout=120)
+    if found.stdout.strip() != "commit":
+        raise BuildError(f"Hands checkout does not have the pinned commit {commit[:12]}; fetch it first")
+    run(["git", "-C", str(checkout), "archive", "--format=tar", "--prefix=maslow-os/", "-o", str(output), commit], timeout=600)
+    if digest(output) != expected:
+        raise BuildError("Hands archive does not reproduce the recipe's pinned SHA-256")
+
+
+def package_identity(package):
+    metadata = run(["bsdtar", "-xOf", str(package), ".PKGINFO"], text=True).stdout
+    fields = {}
+    for line in metadata.splitlines():
+        if " = " in line:
+            key, value = line.split(" = ", 1)
+            fields.setdefault(key, []).append(value)
+    return fields
+
+
+def single_build(recipe, name, release):
+    packages = list(Path(recipe).glob("*.pkg.tar.zst"))
+    if len(packages) != 1 or packages[0].name != f"{name}-{release}-any.pkg.tar.zst":
+        raise BuildError(f"{name} recipe produced an unexpected package set")
+    return packages[0]
 
 
 def inside_container_checks():
@@ -167,14 +243,9 @@ def inside_container_checks():
     run(["node", "tests/ui-contract-test.mjs"], cwd=source, env=env, timeout=300)
 
 
-def archive_preflight(source, package, version):
-    metadata = run(["bsdtar", "-xOf", str(package), ".PKGINFO"], text=True).stdout
-    fields = {}
-    for line in metadata.splitlines():
-        if " = " in line:
-            key, value = line.split(" = ", 1)
-            fields.setdefault(key, []).append(value)
-    if fields.get("pkgname") != ["maslow-hub"] or fields.get("pkgver") != [f"{version}-1"] or fields.get("arch") != ["any"]:
+def archive_preflight(source, package, release):
+    fields = package_identity(package)
+    if fields.get("pkgname") != ["maslow-hub"] or fields.get("pkgver") != [release] or fields.get("arch") != ["any"]:
         raise BuildError("built archive package identity does not match the candidate")
     if fields.get("conflict") or fields.get("replaces"):
         raise BuildError("Hub package may not conflict with or replace unrelated packages")
@@ -192,6 +263,41 @@ updater._validate_archive_paths(Path(sys.argv[2]))
     run(["python", "-c", code, str(source), str(package)], timeout=300)
 
 
+def build_hands(work, source, inputs=Path("/inputs")):
+    """Build maslow-hands from the pinned archive and lay it out as the Hub's Hands bundle."""
+    original = inputs / "recipe" / HANDS_RECIPE / "PKGBUILD"
+    recipe = work / "hands-recipe"
+    shutil.copytree(original.parent, recipe)
+    # makepkg rewrites pkgver (and resets pkgrel) in its copy; compare with the reviewed original.
+    commit, archive_sha = hands_pin(original)
+    # A release build never packages a development checkout (MASLOW_HANDS_SRC).
+    env = {key: value for key, value in os.environ.items() if key != "MASLOW_HANDS_SRC"}
+    env["MASLOW_HANDS_ARCHIVE"] = str(inputs / "hands-source.tar")
+    run(["makepkg", "--nodeps", "--noconfirm"], cwd=recipe, env=env, timeout=1800)
+    packages = list(recipe.glob("*.pkg.tar.zst"))
+    if len(packages) != 1:
+        raise BuildError("maslow-hands recipe produced an unexpected package set")
+    fields = package_identity(packages[0])
+    release = (fields.get("pkgver") or [""])[0]
+    if fields.get("pkgname") != ["maslow-hands"] or fields.get("arch") != ["any"] or len(fields.get("pkgver", [])) != 1 or not re.fullmatch(RELEASE, release):
+        raise BuildError("built maslow-hands archive identity is unexpected")
+    if release != recipe_release(original, release.split("-", 1)[0]):
+        raise BuildError("built maslow-hands release does not match its recipe")
+    package = single_build(recipe, "maslow-hands", release)
+    bundle = work / "hands"
+    (bundle / "packages").mkdir(parents=True)
+    shutil.copyfile(package, bundle / "packages" / package.name)
+    record = {"name": "maslow-hands", "version": release, "filename": package.name, "sha256": digest(package), "size": package.stat().st_size}
+    (bundle / "manifest.json").write_text(json.dumps({"schemaVersion": 1, "packages": [record]}, indent=2) + "\n")
+    # The Hub's own checker also refuses any build but a reviewed pinned archive.
+    run(["python", str(source / "release/check-hands-bundle.py"), str(bundle)])
+    files = {"manifest.json": (bundle / "manifest.json").read_bytes(), "packages/" + package.name: package.read_bytes()}
+    summary = {"version": release, "sourceRepository": HANDS_REPOSITORY, "sourceCommit": commit, "archiveSha256": archive_sha,
+               "package": {key: record[key] for key in ("filename", "sha256", "size")},
+               "manifestSha256": hashlib.sha256(files["manifest.json"]).hexdigest()}
+    return bundle, files, summary
+
+
 def inside_container():
     work = Path("/tmp/build")
     work.mkdir()
@@ -199,6 +305,8 @@ def inside_container():
     shutil.copytree("/inputs/source", source)
     recipe = work / "recipe"
     shutil.copytree("/inputs/recipe/pkgbuilds/maslow-hub", recipe)
+    # Build Hands first so the Hub archive can carry it.
+    hands = build_hands(work, source) if Path(f"/inputs/recipe/{HANDS_RECIPE}").is_dir() else None
     bundle = work / "voice"
     original_voice = voice_files(Path("/inputs/donor.pkg.tar.zst"))
     for name, payload in original_voice.items():
@@ -209,18 +317,33 @@ def inside_container():
     version = json.loads((source / "release/version.json").read_text())["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or json.loads((source / "ui/manifest.json").read_text())["version"] != version:
         raise BuildError("source and UI versions must match")
+    release = recipe_release(recipe / "PKGBUILD", version)
     env = dict(os.environ, MASLOW_HUB_SRC=str(source), MASLOW_VOICE_BUNDLE=str(bundle))
+    env.pop("MASLOW_HANDS_BUNDLE", None)
+    if hands:
+        env["MASLOW_HANDS_BUNDLE"] = str(hands[0])
     run(["makepkg", "--nodeps", "--noconfirm"], cwd=recipe, env=env, timeout=1800)
-    packages = list(recipe.glob("*.pkg.tar.zst"))
-    if len(packages) != 1 or packages[0].name != f"maslow-hub-{version}-1-any.pkg.tar.zst":
-        raise BuildError("recipe produced an unexpected package set")
-    archive_preflight(source, packages[0], version)
-    if voice_files(packages[0]) != original_voice:
+    package = single_build(recipe, "maslow-hub", release)
+    archive_preflight(source, package, release)
+    if voice_files(package) != original_voice:
         raise BuildError("built package did not preserve the exact Voice payload")
+    checks = ["Hub Python tests", "Hub UI contract tests", "unchanged recipe build", "updater archive ownership policy", "package identity and conflict checks", "exact Voice payload comparison"]
+    if hands:
+        if hands_files(package) != hands[1]:
+            raise BuildError("built package did not carry the exact Hands payload")
+        checks += ["maslow-hands pinned-archive build and checks", "Hub Hands bundle check", "exact Hands payload comparison"]
+    else:
+        try:
+            hands_files(package)
+        except BuildError as error:
+            if "missing" not in str(error):
+                raise
+        else:
+            raise BuildError("recipe without maslow-hands produced a Hands payload")
     output = Path("/output")
-    shutil.copyfile(packages[0], output / packages[0].name)
-    result = {"version": version, "voiceManifestSha256": hashlib.sha256(original_voice["manifest.json"]).hexdigest(),
-              "checks": ["Hub Python tests", "Hub UI contract tests", "unchanged recipe build", "updater archive ownership policy", "package identity and conflict checks", "exact Voice payload comparison"]}
+    shutil.copyfile(package, output / package.name)
+    result = {"version": version, "release": release, "voiceManifestSha256": hashlib.sha256(original_voice["manifest.json"]).hexdigest(),
+              "hands": hands[2] if hands else None, "checks": checks}
     (output / "build-result.json").write_text(json.dumps(result))
 
 
@@ -238,7 +361,18 @@ def build(args):
         inputs = root / "inputs"
         inputs.mkdir()
         export_checkout(args.source_dir, args.source_sha, inputs / "source")
-        export_checkout(args.recipe_dir, args.recipe_sha, inputs / "recipe", "pkgbuilds/maslow-hub")
+        # The recipe commit decides whether this Hub carries Hands: the 2.0.3
+        # rollback seed's recipe has no maslow-hands, a 2.x Hands recipe does.
+        with_hands = subprocess.run(["git", "-C", str(args.recipe_dir), "cat-file", "-e", f"{args.recipe_sha}:{HANDS_RECIPE}/PKGBUILD"],
+                                    capture_output=True, timeout=120).returncode == 0
+        export_checkout(args.recipe_dir, args.recipe_sha, inputs / "recipe", "pkgbuilds/maslow-hub", *([HANDS_RECIPE] if with_hands else []))
+        if with_hands:
+            if not getattr(args, "hands_dir", None):
+                raise BuildError("this recipe builds maslow-hands; pass the maslow-os checkout as --hands-dir")
+            if not (inputs / "source/release/check-hands-bundle.py").is_file():
+                raise BuildError("Hub source has no release/check-hands-bundle.py, so it cannot carry Hands")
+            commit, archive_sha = hands_pin(inputs / "recipe" / HANDS_RECIPE / "PKGBUILD")
+            hands_archive(args.hands_dir, commit, archive_sha, inputs / "hands-source.tar")
         donor = inputs / "donor.pkg.tar.zst"
         download(record["packageUrl"], donor, MAX_PACKAGE)
         signature = root / "donor.signature"
@@ -266,14 +400,19 @@ def build(args):
              "--mount", f"type=bind,src={staged},dst=/output", image_file.read_text().strip(),
              "python", "/build-candidate.py", "--inside-container"], timeout=2400)
         result = json.loads((staged / "build-result.json").read_text())
-        filename = f"maslow-hub-{result['version']}-1-any.pkg.tar.zst"
+        release = result["release"]
+        if not re.fullmatch(RELEASE, release) or release.split("-", 1)[0] != result["version"]:
+            raise BuildError("container reported an invalid package release")
+        if bool(result.get("hands")) != with_hands:
+            raise BuildError("container Hands result does not match the recipe")
+        filename = f"maslow-hub-{release}-any.pkg.tar.zst"
         package = staged / filename
-        review = {"schemaVersion": 1, "version": result["version"],
+        review = {"schemaVersion": 2, "version": result["version"], "release": release,
                   "package": {"filename": filename, "sha256": digest(package), "size": package.stat().st_size},
                   "source": {"repository": "letsgomaslow/maslow-hub", "commit": args.source_sha},
                   "recipe": {"repository": "letsgomaslow/maslow-os-pkgs", "commit": args.recipe_sha},
                   "voice": {"sourceVersion": "0.3.2", "sourceSha256": VOICE_SOURCE_SHA256, "manifestSha256": result["voiceManifestSha256"]},
-                  "buildImage": args.arch_image, "notes": notes}
+                  "hands": result.get("hands"), "buildImage": args.arch_image, "notes": notes}
         args.output_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(package, args.output_dir / filename)
         (args.output_dir / "review.json").write_text(json.dumps(review, indent=2) + "\n")
@@ -287,6 +426,7 @@ def main():
     modes.add_argument("--inside-container-checks", action="store_true", help=argparse.SUPPRESS)
     for name in ("source-dir", "recipe-dir", "channel-dir", "public-key", "notes-file", "output-dir"):
         parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--hands-dir", type=Path, help="maslow-os checkout holding the commit the maslow-hands recipe pins")
     for name in ("source-sha", "recipe-sha", "arch-image"):
         parser.add_argument(f"--{name}")
     args = parser.parse_args()
@@ -295,7 +435,7 @@ def main():
             inside_container_checks()
         elif args.inside_container:
             inside_container()
-        elif any(value is None for name, value in vars(args).items() if name not in {"inside_container", "inside_container_checks"}):
+        elif any(value is None for name, value in vars(args).items() if name not in {"inside_container", "inside_container_checks", "hands_dir"}):
             parser.error("all build inputs are required")
         else:
             build(args)

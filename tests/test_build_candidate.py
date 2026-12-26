@@ -138,7 +138,7 @@ class CandidateTests(unittest.TestCase):
     def test_archive_preflight_uses_actual_helper_policy_without_installing(self):
         metadata = "pkgname = maslow-hub\npkgver = 0.3.3-1\narch = any\ndepend = quickshell\n"
         with mock.patch.object(builder, "run", return_value=subprocess.CompletedProcess([], 0, stdout=metadata)) as execute:
-            builder.archive_preflight(self.root / "source", self.root / "package", "0.3.3")
+            builder.archive_preflight(self.root / "source", self.root / "package", "0.3.3-1")
         self.assertEqual(execute.call_args_list[0].args[0][:2], ["bsdtar", "-xOf"])
         command = execute.call_args_list[1].args[0]
         self.assertEqual(command[:2], ["python", "-c"])
@@ -154,11 +154,73 @@ class CandidateTests(unittest.TestCase):
         for metadata in invalid:
             with mock.patch.object(builder, "run", return_value=subprocess.CompletedProcess([], 0, stdout=metadata)) as execute:
                 with self.subTest(metadata=metadata), self.assertRaises(builder.BuildError):
-                    builder.archive_preflight(self.root / "source", self.root / "package", "0.3.3")
+                    builder.archive_preflight(self.root / "source", self.root / "package", "0.3.3-1")
                 self.assertEqual(execute.call_count, 1)
         with mock.patch.object(builder, "run", side_effect=[subprocess.CompletedProcess([], 0, stdout=valid), subprocess.CalledProcessError(1, "helper archive policy")]):
             with self.assertRaises(subprocess.CalledProcessError):
-                builder.archive_preflight(self.root / "source", self.root / "package", "0.3.3")
+                builder.archive_preflight(self.root / "source", self.root / "package", "0.3.3-1")
+
+    def test_archive_preflight_takes_the_release_from_the_recipe_not_an_assumed_one(self):
+        metadata = "pkgname = maslow-hub\npkgver = 2.1.0-5\narch = any\n"
+        with mock.patch.object(builder, "run", return_value=subprocess.CompletedProcess([], 0, stdout=metadata)):
+            builder.archive_preflight(self.root / "source", self.root / "package", "2.1.0-5")
+            with self.assertRaises(builder.BuildError):
+                builder.archive_preflight(self.root / "source", self.root / "package", "2.1.0-1")
+
+    def test_recipe_release_reads_pkgver_and_pkgrel_without_sourcing(self):
+        pkgbuild = self.root / "PKGBUILD"
+        pkgbuild.write_text("pkgname=maslow-hub\n# pkgrel=9 in a comment\npkgver=2.0.3\npkgrel=2\n")
+        self.assertEqual(builder.recipe_release(pkgbuild, "2.0.3"), "2.0.3-2")
+        # pkgver() would replace a stale pkgver and makepkg would reset pkgrel to 1.
+        with self.assertRaisesRegex(builder.BuildError, "must equal"):
+            builder.recipe_release(pkgbuild, "2.1.0")
+        for text in ("pkgver=2.0.3\n", "pkgver=2.0.3\npkgrel=2\npkgrel=3\n", "pkgver=2.0.3\npkgrel=0\n", "pkgver=2.0.3\npkgrel=$(id)\n"):
+            pkgbuild.write_text(text)
+            with self.subTest(text=text), self.assertRaises(builder.BuildError):
+                builder.recipe_release(pkgbuild, "2.0.3")
+
+    def test_hands_pin_and_archive_must_reproduce(self):
+        pkgbuild = self.root / "PKGBUILD"
+        pkgbuild.write_text(f"_hands_commit={'a' * 40}\n_hands_archive_sha256={'b' * 64}\n")
+        self.assertEqual(builder.hands_pin(pkgbuild), ("a" * 40, "b" * 64))
+        pkgbuild.write_text(f"_hands_commit=main\n_hands_archive_sha256={'b' * 64}\n")
+        with self.assertRaises(builder.BuildError):
+            builder.hands_pin(pkgbuild)
+        checkout = self.root / "maslow-os"
+        checkout.mkdir()
+        for argv in (["init", "-q"], ["config", "user.email", "t@example.test"], ["config", "user.name", "t"]):
+            subprocess.run(["git", "-C", str(checkout), *argv], check=True, capture_output=True)
+        (checkout / "LICENSE").write_text("fixture\n")
+        subprocess.run(["git", "-C", str(checkout), "add", "LICENSE"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(checkout), "commit", "-qm", "fixture"], check=True, capture_output=True)
+        commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        expected = subprocess.run(["git", "-C", str(checkout), "archive", "--format=tar", "--prefix=maslow-os/", commit], check=True, capture_output=True).stdout
+        output = self.root / "hands.tar"
+        builder.hands_archive(checkout, commit, hashlib.sha256(expected).hexdigest(), output)
+        self.assertEqual(output.read_bytes(), expected)
+        with self.assertRaisesRegex(builder.BuildError, "pinned SHA-256"):
+            builder.hands_archive(checkout, commit, "0" * 64, self.root / "other.tar")
+        with self.assertRaisesRegex(builder.BuildError, "fetch it first"):
+            builder.hands_archive(checkout, "c" * 40, "0" * 64, self.root / "missing.tar")
+
+    def read_hands(self, entries):
+        path = self.archive(entries)
+        popen = subprocess.Popen
+        with mock.patch.object(builder.subprocess, "Popen", side_effect=lambda argv, **kw: popen(["cat", str(path)], **kw)):
+            return builder.hands_files(path)
+
+    def test_hands_payload_must_match_its_manifest(self):
+        payload = b"synthetic maslow-hands"
+        filename = "maslow-hands-0.1.0-5-any.pkg.tar.zst"
+        record = {"name": "maslow-hands", "version": "0.1.0-5", "filename": filename,
+                  "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+        files = {"manifest.json": json.dumps({"schemaVersion": 1, "packages": [record]}).encode(), "packages/" + filename: payload}
+        entries = [(builder.HANDS_PREFIX + name, data) for name, data in files.items()]
+        self.assertEqual(self.read_hands(entries + [(builder.VOICE_PREFIX + "manifest.json", b"{}")]), files)
+        with self.assertRaisesRegex(builder.BuildError, "missing the Hands"):
+            self.read_hands([(builder.VOICE_PREFIX + "manifest.json", b"{}")])
+        with self.assertRaisesRegex(builder.BuildError, "do not match"):
+            self.read_hands([(builder.HANDS_PREFIX + "manifest.json", files["manifest.json"]), (builder.HANDS_PREFIX + "packages/" + filename, payload + b"x")])
 
     def test_anonymous_download_is_bounded_https(self):
         with mock.patch.object(builder, "run") as execute:
@@ -172,20 +234,55 @@ class CandidateTests(unittest.TestCase):
             builder.download("http://example.test/package", self.root / "download", 1234)
 
     def test_build_keeps_source_offline_and_exports_only_candidate_and_review(self):
+        output, review, commands = self.fake_build(hands=False)
+        self.assertEqual({path.name for path in output.iterdir()}, {"maslow-hub-0.3.3-2-any.pkg.tar.zst", "review.json"})
+        self.assertEqual(review["schemaVersion"], 2)
+        self.assertEqual(review["release"], "0.3.3-2")
+        self.assertIsNone(review["hands"])
+        self.assertFalse(any(argv[:3] == ["git", "-C", str(self.root / "maslow-os")] for argv in commands))
+        containers = [argv for argv in commands if argv[:2] == ["docker", "run"]]
+        self.assertEqual(len(containers), 2)
+        self.assertIn("--inside-container-checks", containers[0])
+        docker = containers[1]
+        self.assertNotIn("--user", docker)  # Image USER builder applies to packaging.
+        self.assertEqual(docker[docker.index("--network") + 1], "none")
+        self.assertNotIn("--env", docker)
+        self.assertTrue(any("dst=/inputs,readonly" in value for value in docker))
+
+    def test_hands_recipe_builds_hands_from_the_pinned_archive_into_the_review(self):
+        output, review, commands = self.fake_build(hands=True)
+        self.assertEqual(review["hands"]["sourceCommit"], "9" * 40)
+        self.assertEqual(review["hands"]["version"], "0.1.0-5")
+        self.assertIn(["git", "-C", str(self.root / "maslow-os"), "archive"], [argv[:4] for argv in commands])
+        with self.assertRaisesRegex(builder.BuildError, "--hands-dir"):
+            self.fake_build(hands=True, hands_dir=None)
+
+    def fake_build(self, hands, hands_dir="default"):
         donor_bytes, package_bytes = b"signed synthetic donor", b"synthetic built package"
         donor_sha = hashlib.sha256(donor_bytes).hexdigest()
         notes = self.root / "notes.json"
         notes.write_text('["Internal staging review candidate."]')
-        output = self.root / "candidate"
+        output = self.root / f"candidate-{len(list(self.root.glob('candidate-*')))}"
         args = SimpleNamespace(arch_image="archlinux@sha256:" + "f" * 64, notes_file=notes,
                                output_dir=output, channel_dir=self.root, public_key=self.root / "public.pem",
                                source_dir=self.root / "source", source_sha="a" * 40,
-                               recipe_dir=self.root / "recipe", recipe_sha="b" * 40)
+                               recipe_dir=self.root / "recipe", recipe_sha="b" * 40,
+                               hands_dir=self.root / "maslow-os" if hands_dir == "default" else hands_dir)
+        hands_summary = {"version": "0.1.0-5", "sourceRepository": "letsgomaslow/maslow-os", "sourceCommit": "9" * 40,
+                         "archiveSha256": "8" * 64, "manifestSha256": "7" * 64,
+                         "package": {"filename": "maslow-hands-0.1.0-5-any.pkg.tar.zst", "sha256": "6" * 64, "size": 3}}
         record = {"packageUrl": "https://github.com/package", "signatureUrl": "https://github.com/signature", "packageSize": len(donor_bytes)}
         commands = []
 
-        def export(checkout, sha, destination, subpath=None):
+        def export(checkout, sha, destination, *subpaths):
             destination.mkdir()
+            for subpath in subpaths:
+                (destination / subpath).mkdir(parents=True)
+            if "pkgbuilds/maslow-hands" in subpaths:
+                (destination / "pkgbuilds/maslow-hands/PKGBUILD").write_text(f"_hands_commit={'9' * 40}\n_hands_archive_sha256={'8' * 64}\n")
+            if destination.name == "source":
+                (destination / "release").mkdir()
+                (destination / "release/check-hands-bundle.py").write_text("")
 
         def download(url, target, limit):
             target.write_bytes(donor_bytes if url.endswith("package") else b"signature")
@@ -202,25 +299,25 @@ class CandidateTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0)
                 mount = next(value for value in argv if "dst=/output" in value)
                 staged = Path(mount.split("src=", 1)[1].split(",", 1)[0])
-                (staged / "maslow-hub-0.3.3-1-any.pkg.tar.zst").write_bytes(package_bytes)
-                (staged / "build-result.json").write_text(json.dumps({"version": "0.3.3", "voiceManifestSha256": "c" * 64}))
+                (staged / "maslow-hub-0.3.3-2-any.pkg.tar.zst").write_bytes(package_bytes)
+                (staged / "build-result.json").write_text(json.dumps({"version": "0.3.3", "release": "0.3.3-2", "voiceManifestSha256": "c" * 64,
+                                                                      "hands": hands_summary if hands else None}))
             return subprocess.CompletedProcess(argv, 0)
 
-        with mock.patch.object(builder, "donor_record", return_value=record), mock.patch.object(builder, "VOICE_SOURCE_SHA256", donor_sha), mock.patch.object(builder, "export_checkout", side_effect=export), mock.patch.object(builder, "download", side_effect=download), mock.patch.object(builder, "verify_signature"), mock.patch.object(builder, "run", side_effect=execute), mock.patch("builtins.print"):
+        def has_recipe(argv, **kwargs):
+            self.assertEqual(argv[3:5], ["cat-file", "-e"])
+            return subprocess.CompletedProcess(argv, 0 if hands else 128)
+
+        def archive(checkout, commit, expected, target):
+            commands.append(["git", "-C", str(checkout), "archive", commit, expected])
+
+        with mock.patch.object(builder, "donor_record", return_value=record), mock.patch.object(builder, "VOICE_SOURCE_SHA256", donor_sha), mock.patch.object(builder, "export_checkout", side_effect=export), mock.patch.object(builder, "download", side_effect=download), mock.patch.object(builder, "verify_signature"), mock.patch.object(builder, "run", side_effect=execute), mock.patch.object(builder.subprocess, "run", side_effect=has_recipe), mock.patch.object(builder, "hands_archive", side_effect=archive), mock.patch("builtins.print"):
             builder.build(args)
-        self.assertEqual({path.name for path in output.iterdir()}, {"maslow-hub-0.3.3-1-any.pkg.tar.zst", "review.json"})
         review = json.loads((output / "review.json").read_text())
         self.assertEqual(review["source"]["commit"], args.source_sha)
         self.assertEqual(review["recipe"]["commit"], args.recipe_sha)
         self.assertEqual(review["package"]["sha256"], hashlib.sha256(package_bytes).hexdigest())
-        containers = [argv for argv in commands if argv[:2] == ["docker", "run"]]
-        self.assertEqual(len(containers), 2)
-        self.assertIn("--inside-container-checks", containers[0])
-        docker = containers[1]
-        self.assertNotIn("--user", docker)  # Image USER builder applies to packaging.
-        self.assertEqual(docker[docker.index("--network") + 1], "none")
-        self.assertNotIn("--env", docker)
-        self.assertTrue(any("dst=/inputs,readonly" in value for value in docker))
+        return output, review, commands
 
 
 if __name__ == "__main__":
