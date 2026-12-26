@@ -14,6 +14,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -297,11 +298,11 @@ class LocalReleaseTest(unittest.TestCase):
             local.Workstation.from_file(path)
 
     # ---- candidate publication -----------------------------------------------
-    def candidate(self, version="0.3.3"):
-        directory = self.base / "candidate"
+    def candidate(self, version="0.3.3", release=None, hands=None):
+        directory = self.base / ("candidate" if release is None else f"candidate-{release}")
         directory.mkdir()
-        package = directory / f"maslow-hub-{version}-1-any.pkg.tar.zst"
-        raw = f"pkgname = maslow-hub\npkgver = {version}-1\narch = any\n".encode()
+        package = directory / f"maslow-hub-{release or version + '-1'}-any.pkg.tar.zst"
+        raw = f"pkgname = maslow-hub\npkgver = {release or version + '-1'}\narch = any\n".encode()
         with tarfile.open(package, "w") as archive:
             member = tarfile.TarInfo(".PKGINFO")
             member.size = len(raw)
@@ -313,8 +314,65 @@ class LocalReleaseTest(unittest.TestCase):
                   "voice": {"sourceVersion": "0.3.2", "sourceSha256": "7cbd9494df66526834a73bc390179c596f18db2e8125694c5b5ba24c1d9ed1ab",
                             "manifestSha256": "c" * 64},
                   "buildImage": "archlinux@sha256:" + "d" * 64, "notes": ["Disposable test candidate."]}
+        if release is not None:
+            review.update(schemaVersion=2, release=release, hands=hands)
         (directory / "review.json").write_text(json.dumps(review))
         return directory
+
+    def test_rollback_seed_then_hands_release_keep_their_package_releases(self):
+        hands = {"version": "0.1.0-5", "sourceRepository": "letsgomaslow/maslow-os", "sourceCommit": "9" * 40,
+                 "archiveSha256": "8" * 64, "manifestSha256": "7" * 64,
+                 "package": {"filename": "maslow-hands-0.1.0-5-any.pkg.tar.zst", "sha256": "6" * 64, "size": 3}}
+        seed = self.candidate("2.0.3", "2.0.3-2")
+        report = local.op_verify(self.station, seed)
+        self.assertEqual(("2.0.3-2", None), (report["candidate"]["release"], report["candidate"]["hands"]))
+        local.op_publish(self.station, seed, local.sha256(seed / "review.json"), push=True)
+        current = self.candidate("2.1.0", "2.1.0-5", hands)
+        self.assertEqual(hands, local.op_verify(self.station, current)["candidate"]["hands"])
+        # Run folders are named by the second; the second publish must not reuse the first one's.
+        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
+        with unittest.mock.patch.object(local, "utc_stamp", lambda now=None: local.dt.datetime.strftime(later, "%Y%m%dT%H%M%SZ")):
+            local.op_publish(self.station, current, local.sha256(current / "review.json"), push=True)
+        manifest = self.remote_json("manifest.json")
+        self.assertEqual(self.releases, manifest["releases"][:-2])
+        self.assertEqual(["2.0.3", "2.1.0"], [item["version"] for item in manifest["releases"][-2:]])
+        self.assertTrue(manifest["releases"][-2]["packageUrl"].endswith("/maslow-hub-2.0.3-2-any.pkg.tar.zst"))
+        self.assertTrue(manifest["releases"][-1]["packageUrl"].endswith("/maslow-hub-2.1.0-5-any.pkg.tar.zst"))
+
+    def recipe_repo(self, pkgbuild=None):
+        recipe = self.base / "recipe"
+        run("git", "init", "--quiet", str(recipe))
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.test")):
+            run("git", "-C", str(recipe), "config", key, value)
+        (recipe / "pkgbuilds/maslow-hub").mkdir(parents=True)
+        (recipe / "pkgbuilds/maslow-hub/PKGBUILD").write_text("pkgver=2.0.3\npkgrel=2\n")
+        if pkgbuild is not None:
+            (recipe / "pkgbuilds/maslow-hands").mkdir()
+            (recipe / "pkgbuilds/maslow-hands/PKGBUILD").write_text(pkgbuild)
+        run("git", "-C", str(recipe), "add", ".")
+        run("git", "-C", str(recipe), "commit", "--quiet", "-m", "recipe")
+        return run("git", "-C", str(recipe), "rev-parse", "HEAD")
+
+    def test_hands_checkout_is_needed_only_for_a_recipe_that_builds_hands(self):
+        self.assertIsNone(local.hands_commit(self.station, self.recipe_repo()))
+        shutil.rmtree(self.base / "recipe")
+        hands = self.base / "maslow-os"
+        run("git", "init", "--quiet", str(hands))
+        run("git", "-C", str(hands), "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--quiet", "--allow-empty", "-m", "hands")
+        pinned = run("git", "-C", str(hands), "rev-parse", "HEAD")
+        recipe_sha = self.recipe_repo(f"_hands_commit={pinned}\n_hands_archive_sha256={'8' * 64}\n")
+        with self.assertRaisesRegex(local.ReleaseError, "handsCheckout"):
+            local.hands_commit(self.station, recipe_sha)
+        self.station.hands = hands
+        self.assertEqual(pinned, local.hands_commit(self.station, recipe_sha))
+
+    def test_configuration_accepts_an_absolute_hands_checkout_only(self):
+        path = self.base / "workstation.json"
+        path.write_text(json.dumps(dict(self.config, handsCheckout=str(self.base / "maslow-os"))))
+        self.assertEqual(self.base / "maslow-os", local.Workstation.from_file(path).hands)
+        path.write_text(json.dumps(dict(self.config, handsCheckout="maslow-os")))
+        with self.assertRaisesRegex(local.ReleaseError, "absolute"):
+            local.Workstation.from_file(path)
 
     def test_publication_requires_the_exact_reviewed_digest(self):
         candidate = self.candidate()

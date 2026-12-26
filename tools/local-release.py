@@ -88,6 +88,8 @@ class Workstation:
         self.root = root
         self.hub = Path(config["hubCheckout"])
         self.recipe = Path(config["recipeCheckout"])
+        # maslow-os, for the archive a maslow-hands recipe pins. Optional: the 2.0.3 seed needs none.
+        self.hands = Path(config["handsCheckout"]) if config.get("handsCheckout") else None
         self.signing = Path(config["signingDir"])
         self.work = Path(config["workDir"])
         self.arch_image = config.get("archImage", ARCH_IMAGE)
@@ -102,7 +104,7 @@ class Workstation:
         required = {"schemaVersion", "hubCheckout", "recipeCheckout", "signingDir", "workDir"}
         if not isinstance(value, dict) or value.get("schemaVersion") != 1 or not required <= set(value):
             raise ReleaseError(f"{path} must be schema 1 with {', '.join(sorted(required))}")
-        for key in required - {"schemaVersion"}:
+        for key in (required - {"schemaVersion"}) | ({"handsCheckout"} & set(value)):
             if not Path(value[key]).is_absolute():
                 raise ReleaseError(f"{key} must be an absolute path")
         return cls(value)
@@ -400,7 +402,8 @@ def op_verify(station: Workstation, candidate: Path | None) -> dict:
             next_manifest, next_catalog = publisher.next_metadata(channel, trust, review,
                                                                   dt.datetime.now(dt.timezone.utc))
             preserved_history(manifest, next_manifest)
-            report["candidate"] = {"version": review["version"], "package": review["package"],
+            report["candidate"] = {"version": review["version"], "release": review.get("release", review["version"] + "-1"),
+                                   "package": review["package"], "hands": review.get("hands"),
                                    "reviewSha256": sha256(candidate / "review.json"),
                                    "source": review["source"]["commit"], "recipe": review["recipe"]["commit"],
                                    "wouldPublishSequence": next_manifest["sequence"],
@@ -409,7 +412,8 @@ def op_verify(station: Workstation, candidate: Path | None) -> dict:
 
 
 def single_package(candidate: Path) -> Path:
-    packages = sorted(candidate.glob("maslow-hub-*-1-any.pkg.tar.zst"))
+    # Any package release: review.json and the archive's .PKGINFO pin the exact one.
+    packages = sorted(candidate.glob("maslow-hub-*-any.pkg.tar.zst"))
     if len(packages) != 1:
         raise ReleaseError(f"{candidate} must contain exactly one maslow-hub package")
     return packages[0]
@@ -429,11 +433,31 @@ def exact_worktree(checkout: Path, commit: str, work: Path, label: str):
         git(checkout, "worktree", "remove", "--force", str(path), check=False)
 
 
+def hands_commit(station: Workstation, recipe_sha: str) -> str | None:
+    """The maslow-os commit the recipe's maslow-hands pins, fetched into the Hands checkout if needed."""
+    pkgbuild = git(station.recipe, "show", f"{recipe_sha}:pkgbuilds/maslow-hands/PKGBUILD", check=False)
+    if not pkgbuild:
+        return None
+    if station.hands is None:
+        raise ReleaseError("This recipe builds maslow-hands; add handsCheckout (a maslow-os clone) to the workstation configuration")
+    builder = load_tool("build-candidate")
+    commit = builder.recipe_field(pkgbuild, "_hands_commit", "[0-9a-f]{40}")
+    if git(station.hands, "cat-file", "-t", f"{commit}^{{commit}}", check=False) != "commit":
+        git(station.hands, "fetch", "--quiet", "origin", commit)
+    return commit
+
+
 def op_prepare(station: Workstation, source_sha: str, recipe_sha: str, notes: list[str]) -> dict:
     """Build a review-only candidate. No signing key is touched."""
     trust = station.trust_root()
     tools = station.tools_commit()
     builder = load_tool("build-candidate")
+    if git(station.recipe, "cat-file", "-t", f"{recipe_sha}^{{commit}}", check=False) != "commit":
+        git(station.recipe, "fetch", "--quiet", "origin", recipe_sha)
+    try:
+        with_hands = hands_commit(station, recipe_sha)
+    except builder.BuildError as error:
+        raise ReleaseError(f"Candidate build failed: {error}") from error
     with station.lock():
         run = station.run_dir("prepare")
         published = run / "published"
@@ -446,7 +470,8 @@ def op_prepare(station: Workstation, source_sha: str, recipe_sha: str, notes: li
                 exact_worktree(station.recipe, recipe_sha, station.work, "recipe") as recipe:
             args = argparse.Namespace(source_dir=source, source_sha=source_sha, recipe_dir=recipe, recipe_sha=recipe_sha,
                                       channel_dir=published, public_key=trust, notes_file=notes_file,
-                                      output_dir=candidate, arch_image=station.arch_image)
+                                      output_dir=candidate, arch_image=station.arch_image,
+                                      hands_dir=station.hands if with_hands else None)
             try:
                 builder.build(args)
             except (builder.BuildError, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
@@ -602,6 +627,8 @@ def op_doctor(station: Workstation) -> dict:
     check("signing files", station.check_signing_files)
     check("hub checkout", lambda: git(station.hub, "rev-parse", "--short", "HEAD"))
     check("recipe checkout", lambda: git(station.recipe, "rev-parse", "--short", "HEAD"))
+    if station.hands is not None:
+        check("hands checkout", lambda: git(station.hands, "rev-parse", "--short", "HEAD"))
     check("docker usable", lambda: subprocess.run(["docker", "info"], capture_output=True, check=True) and None)
     check("github auth", lambda: subprocess.run(["gh", "auth", "status"], capture_output=True, check=True) and None)
     check("pages source", lambda: _pages_source())
@@ -623,12 +650,14 @@ def _immutable_releases():
         raise ReleaseError("immutable releases are not enabled (required before publishing a new version)")
 
 
-def op_init(hub: Path, recipe: Path, signing: Path, work: Path) -> Path:
+def op_init(hub: Path, recipe: Path, signing: Path, work: Path, hands: Path | None = None) -> Path:
     path = config_path()
     if path.exists():
         raise ReleaseError(f"{path} already exists; edit it instead of overwriting")
     value = {"schemaVersion": 1, "hubCheckout": str(hub.resolve()), "recipeCheckout": str(recipe.resolve()),
              "signingDir": str(signing.expanduser()), "workDir": str(work.expanduser())}
+    if hands is not None:
+        value["handsCheckout"] = str(hands.resolve())
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.write_text(json.dumps(value, indent=2) + "\n")
     path.chmod(0o600)
@@ -642,6 +671,7 @@ def main(argv=None) -> int:
     init = commands.add_parser("init", help="write the local workstation configuration")
     init.add_argument("--hub-checkout", type=Path, required=True)
     init.add_argument("--recipe-checkout", type=Path, required=True)
+    init.add_argument("--hands-checkout", type=Path, help="maslow-os clone, for recipes that build maslow-hands")
     init.add_argument("--signing-dir", type=Path, default=Path("~/.config/maslow-release-signing"))
     init.add_argument("--work-dir", type=Path, default=Path("~/.local/share/maslow-release"))
     commands.add_parser("doctor", help="check tools, keys, checkouts, GitHub and the published channel")
@@ -664,7 +694,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
-            print(f"Wrote {op_init(args.hub_checkout, args.recipe_checkout, args.signing_dir, args.work_dir)}")
+            print(f"Wrote {op_init(args.hub_checkout, args.recipe_checkout, args.signing_dir, args.work_dir, args.hands_checkout)}")
             return 0
         station = Workstation.from_file(args.config or config_path())
         if args.command == "doctor":
