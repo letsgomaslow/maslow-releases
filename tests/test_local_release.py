@@ -370,6 +370,16 @@ class LocalReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(local.ReleaseError, "absolute"):
             local.Workstation.from_file(path)
 
+    def test_only_a_hub_package_name_counts_as_the_candidate(self):
+        candidate = self.candidate("2.1.0", "2.1.0-5")
+        for name in ("maslow-hub-debug-2.1.0-5-any.pkg.tar.zst", "maslow-hub-foo-any.pkg.tar.zst",
+                     "maslow-hub-2.1.0-5-x86_64.pkg.tar.zst", "maslow-hub-2.1.0-0-any.pkg.tar.zst"):
+            (candidate / name).write_bytes(b"left over")
+        self.assertEqual(candidate / "maslow-hub-2.1.0-5-any.pkg.tar.zst", local.single_package(candidate))
+        (candidate / "maslow-hub-2.1.0-6-any.pkg.tar.zst").write_bytes(b"second")
+        with self.assertRaisesRegex(local.ReleaseError, "exactly one"):
+            local.single_package(candidate)
+
     def test_publication_requires_the_exact_reviewed_digest(self):
         candidate = self.candidate()
         base = self.tip()

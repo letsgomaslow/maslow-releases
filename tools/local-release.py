@@ -25,6 +25,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -411,9 +412,13 @@ def op_verify(station: Workstation, candidate: Path | None) -> dict:
         return report
 
 
+HUB_PACKAGE = re.compile(r"maslow-hub-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-[1-9][0-9]*-any\.pkg\.tar\.zst")
+
+
 def single_package(candidate: Path) -> Path:
-    # Any package release: review.json and the archive's .PKGINFO pin the exact one.
-    packages = sorted(candidate.glob("maslow-hub-*-any.pkg.tar.zst"))
+    # Any package release: review.json and the archive's .PKGINFO pin the exact one. Only the
+    # Hub's own name pattern counts, so maslow-hub-debug-… and the like are not candidates.
+    packages = sorted(path for path in candidate.iterdir() if HUB_PACKAGE.fullmatch(path.name))
     if len(packages) != 1:
         raise ReleaseError(f"{candidate} must contain exactly one maslow-hub package")
     return packages[0]
