@@ -457,13 +457,14 @@ def op_prepare(station: Workstation, source_sha: str, recipe_sha: str, notes: li
     trust = station.trust_root()
     tools = station.tools_commit()
     builder = load_tool("build-candidate")
-    if git(station.recipe, "cat-file", "-t", f"{recipe_sha}^{{commit}}", check=False) != "commit":
-        git(station.recipe, "fetch", "--quiet", "origin", recipe_sha)
-    try:
-        with_hands = hands_commit(station, recipe_sha)
-    except builder.BuildError as error:
-        raise ReleaseError(f"Candidate build failed: {error}") from error
     with station.lock():
+        # Every fetch into the shared checkouts happens under the workstation lock.
+        if git(station.recipe, "cat-file", "-t", f"{recipe_sha}^{{commit}}", check=False) != "commit":
+            git(station.recipe, "fetch", "--quiet", "origin", recipe_sha)
+        try:
+            with_hands = hands_commit(station, recipe_sha)
+        except builder.BuildError as error:
+            raise ReleaseError(f"Candidate build failed: {error}") from error
         run = station.run_dir("prepare")
         published = run / "published"
         base = station.fetch_channel(published)

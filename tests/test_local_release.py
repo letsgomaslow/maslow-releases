@@ -362,6 +362,41 @@ class LocalReleaseTest(unittest.TestCase):
         self.station.hands = hands
         self.assertEqual(pinned, local.hands_commit(self.station, recipe_sha))
 
+    def test_prepare_fetches_recipe_and_hands_commits_only_under_the_workstation_lock(self):
+        # Both commits exist only on each checkout's origin, so prepare has to fetch them.
+        recipe_origin, hands_origin = self.base / "recipe-origin", self.base / "maslow-os-origin"
+        run("git", "init", "--quiet", str(hands_origin))
+        run("git", "-C", str(hands_origin), "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--quiet", "--allow-empty", "-m", "hands")
+        pinned = run("git", "-C", str(hands_origin), "rev-parse", "HEAD")
+        recipe_sha = self.recipe_repo(f"_hands_commit={pinned}\n_hands_archive_sha256={'8' * 64}\n")
+        (self.base / "recipe").rename(recipe_origin)
+        for checkout, origin in ((self.base / "recipe", recipe_origin), (self.base / "maslow-os", hands_origin)):
+            run("git", "init", "--quiet", str(checkout))
+            run("git", "-C", str(checkout), "remote", "add", "origin", str(origin))
+        self.station.hands = self.base / "maslow-os"
+        fetches, real_git = [], local.git
+
+        def watched(repo, *args, check=True):
+            if args[:1] == ("fetch",) and Path(repo) in {self.station.recipe, self.station.hands}:
+                descriptor = os.open(self.station.work / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    local.fcntl.flock(descriptor, local.fcntl.LOCK_EX | local.fcntl.LOCK_NB)
+                    fetches.append((Path(repo).name, "unlocked"))
+                except BlockingIOError:
+                    fetches.append((Path(repo).name, "locked"))
+                finally:
+                    os.close(descriptor)
+            return real_git(repo, *args, check=check)
+
+        class Stop(Exception):
+            pass
+
+        with unittest.mock.patch.object(local, "git", watched), \
+                unittest.mock.patch.object(self.station, "run_dir", side_effect=Stop):
+            with self.assertRaises(Stop):
+                local.op_prepare(self.station, "a" * 40, recipe_sha, ["note"])
+        self.assertEqual([("recipe", "locked"), ("maslow-os", "locked")], fetches)
+
     def test_configuration_accepts_an_absolute_hands_checkout_only(self):
         path = self.base / "workstation.json"
         path.write_text(json.dumps(dict(self.config, handsCheckout=str(self.base / "maslow-os"))))
