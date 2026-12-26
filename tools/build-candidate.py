@@ -103,8 +103,12 @@ def export_checkout(checkout, sha, output, *subpaths):
             source.extractall(output, filter="data")
 
 
-def payload_files(package, prefix, label):
-    """Read only regular members under prefix; never extract arbitrary package paths."""
+def payload_files(package, prefix, label, require_manifest=True):
+    """Read only regular members under prefix; never extract arbitrary package paths.
+
+    With require_manifest=False an absent bundle is an empty result, so a caller can
+    require that a package carries no file at all under prefix.
+    """
     files = {}
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(["zstd", "-dc", str(package)], stdout=subprocess.PIPE, stderr=errors)
@@ -118,6 +122,8 @@ def payload_files(package, prefix, label):
                     path = PurePosixPath(raw)
                     if path.is_absolute() or ".." in path.parts:
                         raise BuildError("unsafe path in package")
+                    if raw == prefix.rstrip("/") and not member.isdir():
+                        raise BuildError(f"{label} payload path must be a directory")
                     if not raw.startswith(prefix):
                         continue
                     relative = raw[len(prefix):]
@@ -139,7 +145,7 @@ def payload_files(package, prefix, label):
             if process.poll() is None:
                 process.kill()
                 process.wait()
-    if "manifest.json" not in files:
+    if require_manifest and "manifest.json" not in files:
         raise BuildError(f"package is missing the {label} bundle")
     return files
 
@@ -332,14 +338,9 @@ def inside_container():
         if hands_files(package) != hands[1]:
             raise BuildError("built package did not carry the exact Hands payload")
         checks += ["maslow-hands pinned-archive build and checks", "Hub Hands bundle check", "exact Hands payload comparison"]
-    else:
-        try:
-            hands_files(package)
-        except BuildError as error:
-            if "missing" not in str(error):
-                raise
-        else:
-            raise BuildError("recipe without maslow-hands produced a Hands payload")
+    elif payload_files(package, HANDS_PREFIX, "Hands", require_manifest=False):
+        # Any file under the Hands directory, with or without a manifest, is a payload.
+        raise BuildError("recipe without maslow-hands produced a Hands payload")
     output = Path("/output")
     shutil.copyfile(package, output / package.name)
     result = {"version": version, "release": release, "voiceManifestSha256": hashlib.sha256(original_voice["manifest.json"]).hexdigest(),

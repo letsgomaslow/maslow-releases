@@ -222,6 +222,22 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(builder.BuildError, "do not match"):
             self.read_hands([(builder.HANDS_PREFIX + "manifest.json", files["manifest.json"]), (builder.HANDS_PREFIX + "packages/" + filename, payload + b"x")])
 
+    def read_payload(self, entries, prefix, **options):
+        path = self.archive(entries)
+        popen = subprocess.Popen
+        with mock.patch.object(builder.subprocess, "Popen", side_effect=lambda argv, **kw: popen(["cat", str(path)], **kw)):
+            return builder.payload_files(path, prefix, "Hands", **options)
+
+    def test_absent_payload_check_sees_any_file_not_just_a_manifest(self):
+        # No manifest, but a package file under the Hands directory: still a Hands payload.
+        stray = [(builder.HANDS_PREFIX + "packages/x.pkg.tar.zst", b"x")]
+        self.assertEqual({"packages/x.pkg.tar.zst": b"x"}, self.read_payload(stray, builder.HANDS_PREFIX, require_manifest=False))
+        self.assertEqual({}, self.read_payload([("usr/bin/unrelated", b"data")], builder.HANDS_PREFIX, require_manifest=False))
+        with self.assertRaisesRegex(builder.BuildError, "missing"):
+            self.read_payload(stray, builder.HANDS_PREFIX)
+        with self.assertRaisesRegex(builder.BuildError, "directory"):
+            self.read_payload([(builder.HANDS_PREFIX.rstrip("/"), b"not a directory")], builder.HANDS_PREFIX, require_manifest=False)
+
     def test_anonymous_download_is_bounded_https(self):
         with mock.patch.object(builder, "run") as execute:
             builder.download("https://github.com/example/package", self.root / "download", 1234)
