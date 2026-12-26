@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -237,6 +238,142 @@ class CandidateTests(unittest.TestCase):
             self.read_payload(stray, builder.HANDS_PREFIX)
         with self.assertRaisesRegex(builder.BuildError, "directory"):
             self.read_payload([(builder.HANDS_PREFIX.rstrip("/"), b"not a directory")], builder.HANDS_PREFIX, require_manifest=False)
+
+    # ---- the in-container build (build_hands, inside_container) with a fake makepkg ----
+    HANDS_PKGBUILD = f"pkgname=maslow-hands\npkgver=0.1.0\npkgrel=5\n_hands_commit={'9' * 40}\n_hands_archive_sha256={'8' * 64}\n"
+
+    def tar(self, path, entries):
+        with tarfile.open(path, "w") as archive:
+            for name, payload in entries:
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+        return path
+
+    def container_inputs(self, hands=True):
+        inputs = self.root / "inputs"
+        (inputs / "source/release").mkdir(parents=True)
+        (inputs / "source/ui").mkdir()
+        (inputs / "source/release/version.json").write_text('{"version": "2.1.0"}')
+        (inputs / "source/ui/manifest.json").write_text('{"version": "2.1.0"}')
+        (inputs / "recipe/pkgbuilds/maslow-hub").mkdir(parents=True)
+        (inputs / "recipe/pkgbuilds/maslow-hub/PKGBUILD").write_text("pkgname=maslow-hub\npkgver=2.1.0\npkgrel=5\n")
+        if hands:
+            (inputs / "recipe" / builder.HANDS_RECIPE).mkdir(parents=True)
+            (inputs / "recipe" / builder.HANDS_RECIPE / "PKGBUILD").write_text(self.HANDS_PKGBUILD)
+            (inputs / "hands-source.tar").write_bytes(b"pinned archive")
+        self.voice = self.bundle()
+        self.tar(inputs / "donor.pkg.tar.zst", [(".PKGINFO", b"pkgname = maslow-hub\npkgver = 0.3.2-1\narch = any\n")]
+                 + [(builder.VOICE_PREFIX + name, data) for name, data in self.voice.items()])
+        return inputs
+
+    def run_container(self, hands=True, hands_built=(("maslow-hands", "0.1.0-5"),), hub_release="2.1.0-5",
+                      hub_hands="built", environ=None):
+        """Run inside_container with makepkg faked: it drops synthetic packages like the real recipes.
+
+        hands_built: (pkgname, release[, filename]) of each package the maslow-hands recipe leaves.
+        hub_hands: "built" (the Hub carries MASLOW_HANDS_BUNDLE), or a dict of files to carry instead.
+        """
+        inputs, work, output = self.container_inputs(hands), self.root / "work", self.root / "output"
+        output.mkdir()
+        calls = []
+        real_run, popen = subprocess.run, subprocess.Popen
+
+        def execute(argv, **kwargs):
+            calls.append((argv, kwargs))
+            if argv[0] == "makepkg":
+                cwd, env = Path(kwargs["cwd"]), kwargs["env"]
+                if cwd.name == "hands-recipe":
+                    for name, release, *filename in hands_built:
+                        self.tar(cwd / (filename[0] if filename else f"{name}-{release}-any.pkg.tar.zst"),
+                                 [(".PKGINFO", f"pkgname = {name}\npkgver = {release}\narch = any\n".encode()),
+                                  ("usr/lib/maslow-hands/package.json", release.encode())])
+                    return subprocess.CompletedProcess(argv, 0)
+                entries = [(".PKGINFO", f"pkgname = maslow-hub\npkgver = {hub_release}\narch = any\n".encode())]
+                voice = Path(env["MASLOW_VOICE_BUNDLE"])
+                entries += [(builder.VOICE_PREFIX + str(path.relative_to(voice)), path.read_bytes()) for path in sorted(voice.rglob("*")) if path.is_file()]
+                if hub_hands == "built" and "MASLOW_HANDS_BUNDLE" in env:
+                    bundle = Path(env["MASLOW_HANDS_BUNDLE"])
+                    entries += [(builder.HANDS_PREFIX + str(path.relative_to(bundle)), path.read_bytes()) for path in sorted(bundle.rglob("*")) if path.is_file()]
+                elif isinstance(hub_hands, dict):
+                    entries += [(builder.HANDS_PREFIX + name, data) for name, data in hub_hands.items()]
+                self.tar(cwd / f"maslow-hub-{hub_release}-any.pkg.tar.zst", entries)
+                return subprocess.CompletedProcess(argv, 0)
+            if argv[0] == "bsdtar":
+                return real_run(argv, check=True, capture_output=True, text=kwargs.get("text", False))
+            self.assertEqual("python", argv[0])  # the Hub's check scripts and archive preflight
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(builder, "run", side_effect=execute), \
+                mock.patch.object(builder.subprocess, "Popen", side_effect=lambda argv, **kw: popen(["cat", argv[-1]] if argv[0] == "zstd" else argv, **kw)), \
+                mock.patch.dict(os.environ, environ or {}):
+            builder.inside_container(inputs, work, output)
+        return json.loads((output / "build-result.json").read_text()), output, calls
+
+    def test_container_builds_hands_from_the_pinned_archive_and_the_hub_carries_it(self):
+        result, output, calls = self.run_container(environ={"MASLOW_HANDS_SRC": "/home/dev/maslow-os"})
+        self.assertEqual({"maslow-hub-2.1.0-5-any.pkg.tar.zst", "build-result.json"}, {path.name for path in output.iterdir()})
+        self.assertEqual(("2.1.0", "2.1.0-5"), (result["version"], result["release"]))
+        hands = result["hands"]
+        self.assertEqual(("0.1.0-5", "9" * 40, "8" * 64), (hands["version"], hands["sourceCommit"], hands["archiveSha256"]))
+        self.assertEqual("maslow-hands-0.1.0-5-any.pkg.tar.zst", hands["package"]["filename"])
+        self.assertIn("exact Hands payload comparison", result["checks"])
+        makepkg = [kwargs for argv, kwargs in calls if argv[0] == "makepkg"]
+        self.assertEqual(["hands-recipe", "recipe"], [Path(kwargs["cwd"]).name for kwargs in makepkg])
+        # The release build never packages a development checkout.
+        self.assertNotIn("MASLOW_HANDS_SRC", makepkg[0]["env"])
+        self.assertEqual(str(self.root / "inputs/hands-source.tar"), makepkg[0]["env"]["MASLOW_HANDS_ARCHIVE"])
+        self.assertEqual(str(self.root / "work/hands"), makepkg[1]["env"]["MASLOW_HANDS_BUNDLE"])
+        checks = [argv[1] for argv, _ in calls if argv[0] == "python" and argv[1] != "-c"]
+        self.assertEqual([str(self.root / "work/source/release/check-hands-bundle.py"), str(self.root / "work/source/release/check-voice-bundle.py")], checks)
+
+    def test_container_without_a_hands_recipe_builds_no_hands(self):
+        result, output, calls = self.run_container(hands=False, hub_release="2.1.0-5",
+                                                   environ={"MASLOW_HANDS_BUNDLE": "/somewhere/hands"})
+        self.assertIsNone(result["hands"])
+        self.assertNotIn("exact Hands payload comparison", result["checks"])
+        makepkg = [kwargs for argv, kwargs in calls if argv[0] == "makepkg"]
+        self.assertEqual(1, len(makepkg))
+        self.assertNotIn("MASLOW_HANDS_BUNDLE", makepkg[0]["env"])
+
+    def test_container_rejects_an_unexpected_maslow_hands_build(self):
+        cases = {"identity is unexpected": [("maslow-handz", "0.1.0-5")],
+                 # pkgver() moved on, or makepkg reset pkgrel to 1 after it.
+                 "must equal": [("maslow-hands", "0.2.0-5")],
+                 "does not match its recipe": [("maslow-hands", "0.1.0-1")],
+                 "unexpected package set": [("maslow-hands", "0.1.0-5"), ("maslow-hands-debug", "0.1.0-5")],
+                 "recipe produced an unexpected package set": [("maslow-hands", "0.1.0-5", "maslow-hands-0.1.0-5-x86_64.pkg.tar.zst")]}
+        for message, built in cases.items():
+            with self.subTest(message), tempfile.TemporaryDirectory() as temporary:
+                self.root = Path(temporary)
+                with self.assertRaisesRegex(builder.BuildError, message):
+                    self.run_container(hands_built=built)
+                self.assertFalse((self.root / "output/build-result.json").exists())
+
+    def test_container_rejects_a_hub_whose_hands_payload_differs(self):
+        # Self-consistent but different: a manifest and package that agree, yet are not the build.
+        other = b"another maslow-hands build"
+        filename = "maslow-hands-0.1.0-5-any.pkg.tar.zst"
+        record = {"name": "maslow-hands", "version": "0.1.0-5", "filename": filename,
+                  "sha256": hashlib.sha256(other).hexdigest(), "size": len(other)}
+        swapped = {"manifest.json": json.dumps({"schemaVersion": 1, "packages": [record]}).encode(), "packages/" + filename: other}
+        for label, carried, message in (("swapped", swapped, "exact Hands payload"), ("absent", {}, "missing the Hands")):
+            with self.subTest(label), tempfile.TemporaryDirectory() as temporary:
+                self.root = Path(temporary)
+                with self.assertRaisesRegex(builder.BuildError, message):
+                    self.run_container(hub_hands=carried)
+
+    def test_container_rejects_a_hands_payload_in_a_hub_built_without_hands(self):
+        files = {"manifest.json": b"{}", "packages/x.pkg.tar.zst": b"x"}
+        for label, carried in (("with manifest", files), ("without manifest", {"packages/x.pkg.tar.zst": b"x"})):
+            with self.subTest(label), tempfile.TemporaryDirectory() as temporary:
+                self.root = Path(temporary)
+                with self.assertRaisesRegex(builder.BuildError, "without maslow-hands produced a Hands payload"):
+                    self.run_container(hands=False, hub_hands=carried)
+
+    def test_container_rejects_a_hub_release_other_than_the_recipe(self):
+        with self.assertRaisesRegex(builder.BuildError, "unexpected package set"):
+            self.run_container(hub_release="2.1.0-1")
 
     def test_anonymous_download_is_bounded_https(self):
         with mock.patch.object(builder, "run") as execute:

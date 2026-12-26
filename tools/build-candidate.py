@@ -304,17 +304,17 @@ def build_hands(work, source, inputs=Path("/inputs")):
     return bundle, files, summary
 
 
-def inside_container():
-    work = Path("/tmp/build")
+def inside_container(inputs=Path("/inputs"), work=Path("/tmp/build"), output=Path("/output")):
+    # The container mounts; tests pass temporary directories instead.
     work.mkdir()
     source = work / "source"
-    shutil.copytree("/inputs/source", source)
+    shutil.copytree(inputs / "source", source)
     recipe = work / "recipe"
-    shutil.copytree("/inputs/recipe/pkgbuilds/maslow-hub", recipe)
+    shutil.copytree(inputs / "recipe/pkgbuilds/maslow-hub", recipe)
     # Build Hands first so the Hub archive can carry it.
-    hands = build_hands(work, source) if Path(f"/inputs/recipe/{HANDS_RECIPE}").is_dir() else None
+    hands = build_hands(work, source, inputs) if (inputs / "recipe" / HANDS_RECIPE).is_dir() else None
     bundle = work / "voice"
-    original_voice = voice_files(Path("/inputs/donor.pkg.tar.zst"))
+    original_voice = voice_files(inputs / "donor.pkg.tar.zst")
     for name, payload in original_voice.items():
         target = bundle / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -341,7 +341,6 @@ def inside_container():
     elif payload_files(package, HANDS_PREFIX, "Hands", require_manifest=False):
         # Any file under the Hands directory, with or without a manifest, is a payload.
         raise BuildError("recipe without maslow-hands produced a Hands payload")
-    output = Path("/output")
     shutil.copyfile(package, output / package.name)
     result = {"version": version, "release": release, "voiceManifestSha256": hashlib.sha256(original_voice["manifest.json"]).hexdigest(),
               "hands": hands[2] if hands else None, "checks": checks}
