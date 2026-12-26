@@ -18,8 +18,8 @@ The passphrase is typed into OpenSSL's own prompt each time. It is never stored,
 ## One-time setup
 
 1. Python 3.12+, Git, OpenSSL, bsdtar, zstd, curl, Docker (for `prepare`) and an authenticated `gh`.
-2. Clone `maslow-releases`, `maslow-hub` and `maslow-os-pkgs` as development checkouts, not installed runtime paths.
-3. `python3 tools/local-release.py init --hub-checkout … --recipe-checkout …`
+2. Clone `maslow-releases`, `maslow-hub`, `maslow-os-pkgs` and `maslow-os` (for Hands) as development checkouts, not installed runtime paths.
+3. `python3 tools/local-release.py init --hub-checkout … --recipe-checkout … --hands-checkout …` (an existing configuration: add `"handsCheckout": "/abs/path/maslow-os"` to `workstation.json`).
 4. Create the signing directory with mode 700 and copy the existing encrypted key and public key into it privately with mode 600. Never generate a replacement key.
 5. `python3 tools/local-release.py fingerprint`: OpenSSL asks for the passphrase and the tool compares the private-key-derived fingerprint with the pinned `daacaa5aac138710a3950097b29a05abd3f69c9a8efad512321c45f3103d1ee4`.
 6. `python3 tools/local-release.py doctor`
@@ -28,11 +28,63 @@ The passphrase is typed into OpenSSL's own prompt each time. It is never stored,
 
 - `verify [--candidate DIR]` (no key): fetches `signed-staging`, verifies both signed pairs, checks that Pages serves exactly that commit and, for a candidate, shows the sequence it would publish and the rollback releases it keeps.
 - `renew [--no-push]`: re-signs the published channel with a fresh 30-day window. It changes only `sequence`, `generatedAt` and `expiresAt`.
-- `prepare --source-sha … --recipe-sha … --note …` (no key): builds a review-only candidate in the isolated Arch container from detached worktrees at the exact commits. Developer checkouts are left untouched. It records the package checksum and the review digest.
+- `prepare --source-sha … --recipe-sha … --note …` (no key): builds a review-only candidate in the isolated Arch container from detached worktrees at the exact commits. Developer checkouts are left untouched. It records the package checksum and the review digest. If the recipe commit has `pkgbuilds/maslow-hands`, maslow-hands is built first (see below) and the Hub carries it.
 - `publish --candidate DIR --approve <review sha256> [--no-push]`: signs and publishes an approved candidate. It never runs without the exact reviewed digest; publish a new version only after the release owner approves that digest.
 
 `--no-push` signs and verifies everything locally and publishes nothing. Use it to rehearse with the production key.
 - `resume` (no passphrase): finishes an interrupted publish. `publish` keeps its signed files in the run folder before uploading. `resume` re-verifies them against the pinned key and the approved checksum, compares any draft assets byte for byte and uploads only missing ones (never replacing), publishes the release, checks the anonymous downloads and promotes the channel. It refuses if anyone has published since the run started.
+
+## Hub 2.x with Hands inside
+
+`build-candidate.py` decides from the recipe commit alone:
+
+- **Recipe with `pkgbuilds/maslow-hands`** (maslow-os-pkgs `hands-v1`, Hub 2.1.0). On the host it makes the maslow-os archive that recipe pins (`git archive --format=tar --prefix=maslow-os/ <_hands_commit>`) from the commit object in `handsCheckout`, fetching the commit if needed, and refuses unless it reproduces `_hands_archive_sha256`. In the container it builds maslow-hands from that archive (never `MASLOW_HANDS_SRC`, whose builds `check-hands-bundle.py` rejects), runs its `check()`, lays out the bundle (`manifest.json` + `packages/`), runs the Hub source's `release/check-hands-bundle.py`, builds the Hub with `MASLOW_HANDS_BUNDLE` and the usual Voice bundle, and requires the built Hub's `/usr/share/maslow-hub/hands/` to be those exact bytes.
+- **Recipe without it** (the 2.0.3 seed). No Hands is built and the Hub must carry no Hands payload.
+
+The package release (`pkgver-pkgrel`) comes from the recipe and is checked against the built archives. The recipe's `pkgver` must equal the source's `release/version.json`, because `pkgver()` would otherwise rewrite it and makepkg would reset `pkgrel` to 1. The review is schema 2: it adds `release` (for example `2.1.0-5`) and `hands` (the maslow-os commit, the archive SHA-256, the maslow-hands package and bundle-manifest digests, or `null`). `publish` still accepts schema 1 reviews, which mean release `-1` and no Hands.
+
+The Hub source commit you prepare must include the fixes on maslow-hub `hands-v2-tests` (`8e34ace`, `7d8caf9`, `30da965`). Without `8e34ace`, the Hub's own test run inside the container fails: `test_real_unreaped_zombie_is_terminal_not_unknown_or_router_authority` needs `/usr/lib/maslow-free-ai/node/bin/node`, which the build image does not have. Push that commit to `origin` first so `prepare` can fetch it.
+
+`.github/workflows/release-hub.yml` has not been changed. It passes no `--hands-dir`, so it can still build the seed but refuses a Hands recipe.
+
+### Release order on the channel
+
+`publish` only accepts a version higher than every one in the manifest (0.3.5 at sequence 9), so:
+
+1. `verify`
+2. `prepare` the 2.0.3 seed (below). The release owner reviews `review.json` and approves its SHA-256.
+3. `publish --candidate <run>/candidate --approve <digest>`. A person types the passphrase three times.
+4. `prepare --source-sha <Hub 2.1.0 commit> --recipe-sha <maslow-os-pkgs hands-v1 commit> --note …`. The owner reviews `review.json`, including `hands.sourceCommit`, `hands.archiveSha256` and `hands.package.sha256`, and approves its digest.
+5. `publish` it the same way, then `verify`.
+
+Each `publish` can be rehearsed first with `--no-push`. That signs with the real key (so it still needs the passphrase) and publishes nothing.
+
+### The 2.0.3 rollback seed
+
+The laptops run `maslow-hub 2.0.3-2`. Hub's updater refuses to apply an update unless the signed manifest also lists the installed version as a rollback release (`ROLLBACK_SEED_REQUIRED`, install.py). That check compares the version without its pkgrel (updater.py `fields[1].split("-", 1)[0]`), so any signed 2.0.3 satisfies it. A rollback would then install that build, so the seed is rebuilt from the same sources the laptops came from (HUB-PLAN-2026-12-24 Phase 6.3):
+
+- Hub source: `codex/hub-private-state-20261017` at `6eed636526c3dd39831ce0c3a32f5a98e5e4b6c2` (2.0.3), plus one test-only commit. Branch `hands-v2-seed-2.0.3` cherry-picks `8e34ace` on top of it, for the same container test failure. `tests/` is not packaged, so the payload is unchanged. Push that branch and use its tip as `--source-sha`.
+- Recipe: maslow-os-pkgs `codex/iso-blockers-20261017`, last Hub change `5438e25604fda95c98ead20475a43a855d5a927c` (`pkgver=2.0.3`, `pkgrel=2`). It has no maslow-hands.
+
+```
+python3 tools/local-release.py verify
+python3 tools/local-release.py prepare \
+  --source-sha <tip of maslow-hub hands-v2-seed-2.0.3> \
+  --recipe-sha 5438e25604fda95c98ead20475a43a855d5a927c \
+  --note "Maslow Hub 2.0.3 (2.0.3-2): rollback release for systems that run 2.0.3."
+python3 tools/local-release.py verify --candidate ~/.local/share/maslow-release/runs/<stamp>-prepare/candidate
+# release owner approves the printed reviewSha256, then a person runs:
+python3 tools/local-release.py publish --candidate …/candidate --approve <reviewSha256>
+```
+
+The seed is not byte-identical to the installed package. It has a new build date, and it carries the reviewed Voice bundle under `/usr/share/maslow-hub/voice/`, like every candidate this tool builds. The laptops' 2.0.3-2 has no such directory.
+
+## What only the owner or a person on site can do
+
+- **Approve** each candidate by its `review.json` SHA-256 (`--approve`). Nothing here approves on the owner's behalf.
+- **Type the passphrase** for `publish`, `renew` and `fingerprint` in a real terminal. It is never stored or passed in.
+- **Push** the Hub source commits (`hands-v2-tests` work merged into the 2.1.0 source, `hands-v2-seed-2.0.3`) so that `prepare` can fetch them.
+- **On the other laptop**, enroll the trust root once with `bootstrap-trust.py --fingerprint daacaa5aac138710a3950097b29a05abd3f69c9a8efad512321c45f3103d1ee4` (sudo, fingerprint checked out of band), install any missing dependencies with pacman, then Hub → Updates → Apply 2.1.0 and Hands → Install Hands (HUB-PLAN "The other laptop").
 
 ## Two workstations, one channel
 
