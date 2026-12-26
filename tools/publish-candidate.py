@@ -23,6 +23,10 @@ from signing import canonical, check_private_key, sign, verify, write_atomic
 REPOSITORY = "letsgomaslow/maslow-releases"
 SEMVER = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 SHA256 = r"[0-9a-f]{64}"
+PKGREL = r"[1-9][0-9]*"
+# Schema 1 reviews predate pkgrel and Hands: their release was always "-1".
+REVIEW_FIELDS = {1: {"schemaVersion", "version", "package", "source", "recipe", "notes", "voice", "buildImage"}}
+REVIEW_FIELDS[2] = REVIEW_FIELDS[1] | {"release", "hands"}
 REFRESH_FIELDS = {"sequence", "generatedAt", "expiresAt"}
 
 
@@ -39,12 +43,15 @@ def require(condition: bool, message: str) -> None:
 def load_review(path: Path, package: Path) -> dict:
     require(path.stat().st_size <= 65536, "Review metadata is too large")
     value = json.loads(path.read_text())
-    require(isinstance(value, dict) and set(value) == {
-        "schemaVersion", "version", "package", "source", "recipe", "notes", "voice", "buildImage"
-    }, "Review must contain only the allowlisted public provenance fields")
-    require(value["schemaVersion"] == 1 and isinstance(value["version"], str)
+    require(isinstance(value, dict) and value.get("schemaVersion") in REVIEW_FIELDS
+            and set(value) == REVIEW_FIELDS[value["schemaVersion"]],
+            "Review must contain only the allowlisted public provenance fields")
+    require(isinstance(value["version"], str)
             and re.fullmatch(SEMVER, value["version"]) is not None, "Invalid candidate version")
-    expected_name = f"maslow-hub-{value['version']}-1-any.pkg.tar.zst"
+    release = value.get("release", value["version"] + "-1")
+    require(isinstance(release, str) and re.fullmatch(re.escape(value["version"]) + "-" + PKGREL, release) is not None,
+            "Candidate release must be the reviewed version plus a package release")
+    expected_name = f"maslow-hub-{release}-any.pkg.tar.zst"
     info = value["package"]
     require(isinstance(info, dict) and set(info) == {"filename", "sha256", "size"}, "Invalid package review")
     require(package.is_file() and not package.is_symlink() and package.name == expected_name
@@ -64,6 +71,20 @@ def load_review(path: Path, package: Path) -> dict:
             and voice["sourceSha256"] == "7cbd9494df66526834a73bc390179c596f18db2e8125694c5b5ba24c1d9ed1ab"
             and isinstance(voice["manifestSha256"], str)
             and re.fullmatch(SHA256, voice["manifestSha256"]) is not None, "Invalid Voice donor provenance")
+    hands = value.get("hands")
+    if hands is not None:
+        require(isinstance(hands, dict) and set(hands) == {"version", "sourceRepository", "sourceCommit", "archiveSha256",
+                                                           "package", "manifestSha256"}
+                and isinstance(hands["version"], str) and re.fullmatch(SEMVER + "-" + PKGREL, hands["version"]) is not None
+                and hands["sourceRepository"] == "letsgomaslow/maslow-os"
+                and isinstance(hands["sourceCommit"], str) and re.fullmatch(r"[0-9a-f]{40}", hands["sourceCommit"]) is not None
+                and all(isinstance(hands[key], str) and re.fullmatch(SHA256, hands[key]) is not None
+                        for key in ("archiveSha256", "manifestSha256")), "Invalid Hands provenance")
+        bundled = hands["package"]
+        require(isinstance(bundled, dict) and set(bundled) == {"filename", "sha256", "size"}
+                and bundled.get("filename") == f"maslow-hands-{hands['version']}-any.pkg.tar.zst"
+                and isinstance(bundled["sha256"], str) and re.fullmatch(SHA256, bundled["sha256"]) is not None
+                and type(bundled["size"]) is int and 0 < bundled["size"] <= 1024**3, "Invalid bundled Hands package")
     require(isinstance(value["buildImage"], str)
             and re.fullmatch(r"archlinux@sha256:" + SHA256, value["buildImage"]) is not None, "Build image must be pinned")
     require(isinstance(value["notes"], list) and 1 <= len(value["notes"]) <= 20
@@ -83,7 +104,7 @@ def load_review(path: Path, package: Path) -> dict:
         if " = " in line:
             key, item = line.split(" = ", 1)
             fields.setdefault(key, []).append(item)
-    for key, expected in (("pkgname", "maslow-hub"), ("pkgver", value["version"] + "-1"), ("arch", "any")):
+    for key, expected in (("pkgname", "maslow-hub"), ("pkgver", release), ("arch", "any")):
         require(fields.get(key) == [expected], f"Package {key} does not match reviewed candidate")
     return value
 

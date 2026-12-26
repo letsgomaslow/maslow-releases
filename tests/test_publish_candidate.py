@@ -116,6 +116,64 @@ class CandidatePublication(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pkgver"):
             self.prepare()
 
+    def schema2(self, release="2.1.0-5", hands=True):
+        version = release.split("-", 1)[0]
+        self.package.unlink()
+        self.package = self.root / f"maslow-hub-{release}-any.pkg.tar.zst"
+        self.make_package(release)
+        self.review.update(schemaVersion=2, version=version, release=release,
+                           package={"filename": self.package.name, "size": self.package.stat().st_size,
+                                    "sha256": publisher.digest(self.package)},
+                           hands={"version": "0.1.0-5", "sourceRepository": "letsgomaslow/maslow-os", "sourceCommit": "9" * 40,
+                                  "archiveSha256": "8" * 64, "manifestSha256": "7" * 64,
+                                  "package": {"filename": "maslow-hands-0.1.0-5-any.pkg.tar.zst", "sha256": "6" * 64, "size": 3}}
+                           if hands else None)
+        self.save_review()
+
+    def test_schema_2_publishes_the_reviewed_package_release_with_hands(self):
+        self.schema2()
+        self.prepare()
+        release = json.loads((self.output / "channel/manifest.json").read_text())["releases"][-1]
+        self.assertEqual(release["version"], "2.1.0")
+        self.assertTrue(release["packageUrl"].endswith("/maslow-hub-2.1.0-5-any.pkg.tar.zst"))
+        self.assertEqual(json.loads((self.output / "artifacts/review.json").read_text())["hands"]["version"], "0.1.0-5")
+
+    def test_schema_2_rollback_seed_without_hands(self):
+        self.schema2("2.0.3-2", hands=False)
+        self.prepare()
+        release = json.loads((self.output / "channel/manifest.json").read_text())["releases"][-1]
+        self.assertTrue(release["packageUrl"].endswith("/maslow-hub-2.0.3-2-any.pkg.tar.zst"))
+
+    def test_package_release_must_match_review(self):
+        self.schema2()
+        self.make_package("2.1.0-1")
+        self.review["package"].update(size=self.package.stat().st_size, sha256=publisher.digest(self.package))
+        self.save_review()
+        with self.assertRaisesRegex(ValueError, "pkgver"):
+            self.prepare()
+        for release in ("2.1.1-5", "2.1.0-0", "2.1.0", 5):
+            self.review["release"] = release
+            self.save_review()
+            with self.subTest(release=release), self.assertRaises(ValueError):
+                self.prepare()
+
+    def test_schema_1_still_means_release_1_and_has_no_hands_fields(self):
+        self.review["release"] = "0.3.3-1"
+        self.save_review()
+        with self.assertRaisesRegex(ValueError, "allowlisted"):
+            self.prepare()
+
+    def test_invalid_hands_provenance_is_rejected(self):
+        self.schema2()
+        for field, value in (("sourceRepository", "someone/else"), ("sourceCommit", "main"), ("version", "0.1.0"),
+                             ("package", {"filename": "other.pkg.tar.zst", "sha256": "6" * 64, "size": 3})):
+            hands = dict(self.review["hands"], **{field: value})
+            self.review["hands"] = hands
+            self.save_review()
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Hands"):
+                self.prepare()
+            self.schema2()
+
     def test_unexpected_provenance_field_cannot_be_published(self):
         self.review["privateBuildLog"] = "not public"
         self.save_review()
