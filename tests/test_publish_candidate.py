@@ -14,6 +14,9 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("publish_candidate", Path(__file__).resolve().parents[1] / "tools/publish-candidate.py")
 publisher = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(publisher)
+FIXTURE = importlib.util.spec_from_file_location("hands_fixture", Path(__file__).resolve().parent / "hands_fixture.py")
+fixture = importlib.util.module_from_spec(FIXTURE)
+FIXTURE.loader.exec_module(fixture)
 
 
 class CandidatePublication(unittest.TestCase):
@@ -116,18 +119,17 @@ class CandidatePublication(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pkgver"):
             self.prepare()
 
-    def schema2(self, release="2.1.0-5", hands=True):
+    def schema2(self, release="2.1.0-5", hands=True, carried="same", summary=None, extra=()):
+        """A schema 2 candidate. `carried` is the Hands bundle actually inside the package."""
         version = release.split("-", 1)[0]
+        files, reviewed = fixture.hands_bundle()
         self.package.unlink()
         self.package = self.root / f"maslow-hub-{release}-any.pkg.tar.zst"
-        self.make_package(release)
+        fixture.hub_package(self.package, release, files if carried == "same" and hands else carried if carried != "same" else None, extra)
         self.review.update(schemaVersion=2, version=version, release=release,
                            package={"filename": self.package.name, "size": self.package.stat().st_size,
                                     "sha256": publisher.digest(self.package)},
-                           hands={"version": "0.1.0-5", "sourceRepository": "letsgomaslow/maslow-os", "sourceCommit": "9" * 40,
-                                  "archiveSha256": "8" * 64, "manifestSha256": "7" * 64,
-                                  "package": {"filename": "maslow-hands-0.1.0-5-any.pkg.tar.zst", "sha256": "6" * 64, "size": 3}}
-                           if hands else None)
+                           hands=(summary or reviewed) if hands else None)
         self.save_review()
 
     def test_schema_2_publishes_the_reviewed_package_release_with_hands(self):
@@ -162,6 +164,69 @@ class CandidatePublication(unittest.TestCase):
         self.save_review()
         with self.assertRaisesRegex(ValueError, "allowlisted"):
             self.prepare()
+
+    def test_hands_provenance_is_checked_against_the_package_bytes(self):
+        files, reviewed = fixture.hands_bundle()
+        other_build = fixture.hands_bundle(commit="5" * 40)[0]
+        cases = {
+            # The review shows the reviewed commit; the package carries a different Hands build.
+            "different build": dict(carried=other_build),
+            "no payload": dict(carried=None),
+            "manifest digest": dict(summary=dict(reviewed, manifestSha256="7" * 64)),
+            "package record": dict(summary=dict(reviewed, package=dict(reviewed["package"], size=3))),
+            "review commit": dict(summary=dict(reviewed, sourceCommit="5" * 40)),
+            "review archive": dict(summary=dict(reviewed, archiveSha256="4" * 64)),
+            "extra member": dict(extra=[(fixture.HUB_HANDS + "packages/other.pkg.tar.zst", b"x")]),
+            "symlink": None,
+        }
+        for label, options in cases.items():
+            with self.subTest(label):
+                if label == "symlink":
+                    self.schema2()
+                    stream = io.BytesIO(self.package.read_bytes())
+                    with tarfile.open(self.package, "w") as archive, tarfile.open(fileobj=stream) as source:
+                        for member in source:
+                            if member.name.endswith("manifest.json"):
+                                member.type, member.linkname, member.size = tarfile.SYMTYPE, "/etc/passwd", 0
+                                archive.addfile(member)
+                            else:
+                                archive.addfile(member, source.extractfile(member))
+                    self.review["package"].update(size=self.package.stat().st_size, sha256=publisher.digest(self.package))
+                    self.save_review()
+                else:
+                    self.schema2(**options)
+                with self.assertRaisesRegex(ValueError, "Hands|regular"):
+                    self.prepare()
+                self.assertFalse(self.output.exists())
+
+    def test_a_review_without_hands_cannot_hide_a_hands_payload(self):
+        files, _ = fixture.hands_bundle()
+        self.schema2("2.0.3-2", hands=False, carried=files)
+        with self.assertRaisesRegex(ValueError, "Hands payload that the review does not show"):
+            self.prepare()
+        # Schema 1 reviews never carry Hands either.
+        self.package.unlink()
+        self.package = self.root / "maslow-hub-0.3.3-1-any.pkg.tar.zst"
+        fixture.hub_package(self.package, "0.3.3-1", files)
+        self.review = {key: value for key, value in self.review.items() if key not in {"release", "hands"}}
+        self.review.update(schemaVersion=1, version="0.3.3", package={"filename": self.package.name, "size": self.package.stat().st_size,
+                                                                      "sha256": publisher.digest(self.package)})
+        self.save_review()
+        with self.assertRaisesRegex(ValueError, "Hands payload that the review does not show"):
+            self.prepare()
+
+    def test_bundled_hands_must_come_from_the_pinned_archive(self):
+        for label, package in (("development checkout", fixture.hands_package(mode="development-checkout", reviewed=False)),
+                               ("other commit", fixture.hands_package(commit="5" * 40)),
+                               ("other archive", fixture.hands_package(archive="4" * 64)),
+                               ("other version", fixture.hands_package(version="0.1.0-4")),
+                               ("no source.json", fixture.tar_bytes([(".PKGINFO", fixture.pkginfo("maslow-hands", "0.1.0-5"))])),
+                               ("other name", fixture.tar_bytes([(".PKGINFO", fixture.pkginfo("maslow-voice", "0.1.0-5"))]))):
+            files, summary = fixture.hands_bundle(package=package)
+            with self.subTest(label):
+                self.schema2(carried=files, summary=summary)
+                with self.assertRaisesRegex(ValueError, "Hands"):
+                    self.prepare()
 
     def test_invalid_hands_provenance_is_rejected(self):
         self.schema2()

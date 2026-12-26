@@ -6,12 +6,10 @@ publishes anything. Passing these tests is not evidence of a real publication.
 """
 import datetime as dt
 import importlib.util
-import io
 import json
 import os
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import unittest
 import unittest.mock
@@ -21,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("local_release", ROOT / "tools/local-release.py")
 local = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(local)
+FIXTURE = importlib.util.spec_from_file_location("hands_fixture", ROOT / "tests/hands_fixture.py")
+fixture = importlib.util.module_from_spec(FIXTURE)
+FIXTURE.loader.exec_module(fixture)
 
 PASSPHRASE = "disposable-test-passphrase"
 FILES = local.CHANNEL_FILES
@@ -299,14 +300,11 @@ class LocalReleaseTest(unittest.TestCase):
 
     # ---- candidate publication -----------------------------------------------
     def candidate(self, version="0.3.3", release=None, hands=None):
+        """hands: (bundle files, review summary) from hands_fixture, carried by the package."""
         directory = self.base / ("candidate" if release is None else f"candidate-{release}")
         directory.mkdir()
         package = directory / f"maslow-hub-{release or version + '-1'}-any.pkg.tar.zst"
-        raw = f"pkgname = maslow-hub\npkgver = {release or version + '-1'}\narch = any\n".encode()
-        with tarfile.open(package, "w") as archive:
-            member = tarfile.TarInfo(".PKGINFO")
-            member.size = len(raw)
-            archive.addfile(member, io.BytesIO(raw))
+        fixture.hub_package(package, release or version + "-1", hands[0] if hands else None)
         review = {"schemaVersion": 1, "version": version,
                   "package": {"filename": package.name, "size": package.stat().st_size, "sha256": local.sha256(package)},
                   "source": {"repository": "letsgomaslow/maslow-hub", "commit": "a" * 40},
@@ -315,20 +313,18 @@ class LocalReleaseTest(unittest.TestCase):
                             "manifestSha256": "c" * 64},
                   "buildImage": "archlinux@sha256:" + "d" * 64, "notes": ["Disposable test candidate."]}
         if release is not None:
-            review.update(schemaVersion=2, release=release, hands=hands)
+            review.update(schemaVersion=2, release=release, hands=hands[1] if hands else None)
         (directory / "review.json").write_text(json.dumps(review))
         return directory
 
     def test_rollback_seed_then_hands_release_keep_their_package_releases(self):
-        hands = {"version": "0.1.0-5", "sourceRepository": "letsgomaslow/maslow-os", "sourceCommit": "9" * 40,
-                 "archiveSha256": "8" * 64, "manifestSha256": "7" * 64,
-                 "package": {"filename": "maslow-hands-0.1.0-5-any.pkg.tar.zst", "sha256": "6" * 64, "size": 3}}
+        hands = fixture.hands_bundle()
         seed = self.candidate("2.0.3", "2.0.3-2")
         report = local.op_verify(self.station, seed)
         self.assertEqual(("2.0.3-2", None), (report["candidate"]["release"], report["candidate"]["hands"]))
         local.op_publish(self.station, seed, local.sha256(seed / "review.json"), push=True)
         current = self.candidate("2.1.0", "2.1.0-5", hands)
-        self.assertEqual(hands, local.op_verify(self.station, current)["candidate"]["hands"])
+        self.assertEqual(hands[1], local.op_verify(self.station, current)["candidate"]["hands"])
         # Run folders are named by the second; the second publish must not reuse the first one's.
         later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)
         with unittest.mock.patch.object(local, "utc_stamp", lambda now=None: local.dt.datetime.strftime(later, "%Y%m%dT%H%M%SZ")):

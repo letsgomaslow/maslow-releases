@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -28,6 +29,9 @@ PKGREL = r"[1-9][0-9]*"
 REVIEW_FIELDS = {1: {"schemaVersion", "version", "package", "source", "recipe", "notes", "voice", "buildImage"}}
 REVIEW_FIELDS[2] = REVIEW_FIELDS[1] | {"release", "hands"}
 REFRESH_FIELDS = {"sequence", "generatedAt", "expiresAt"}
+HANDS_PREFIX = "usr/share/maslow-hub/hands/"
+HANDS_SOURCE = "usr/share/maslow-hands/source.json"
+MAX_PAYLOAD = 2 * 1024**3
 
 
 def digest(path: Path) -> str:
@@ -38,6 +42,82 @@ def digest(path: Path) -> str:
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def regular_files(package: Path, wanted, limit: int = MAX_PAYLOAD) -> dict[str, bytes]:
+    """The regular members whose names `wanted` selects, read without extracting or running anything.
+
+    bsdtar re-emits the (zstd) package as a plain tar stream, so member types can be checked:
+    anything selected that is not a directory or a regular file is refused.
+    """
+    files: dict[str, bytes] = {}
+    with tempfile.TemporaryFile() as errors, \
+            subprocess.Popen(["bsdtar", "-cf", "-", "@" + str(package)], stdout=subprocess.PIPE, stderr=errors) as process:
+        try:
+            total = 0
+            with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+                for member in archive:
+                    name = member.name[2:] if member.name.startswith("./") else member.name
+                    if not wanted(name) or member.isdir():
+                        continue
+                    require(member.isfile() and name not in files, f"Package member {name} must be a unique regular file")
+                    total += member.size
+                    require(total <= limit, "Package payload exceeds its size bound")
+                    files[name] = archive.extractfile(member).read()
+        except tarfile.TarError as error:
+            raise ValueError("Cannot read package contents") from error
+        finally:
+            process.stdout.close()
+        require(process.wait() == 0, "Cannot read package contents")
+    return files
+
+
+def check_hands(package: Path, hands: dict | None) -> None:
+    """The Hands provenance the owner approves must be the Hands build the package carries.
+
+    The Hub's manifest.json and maslow-hands package must match the review byte for byte, and
+    the source.json inside that package must name the reviewed commit and pinned archive.
+    """
+    found = regular_files(package, lambda name: name.startswith(HANDS_PREFIX) or name == HANDS_PREFIX[:-1])
+    payload = {name[len(HANDS_PREFIX):]: data for name, data in found.items()}
+    if hands is None:
+        require(not found, "Package carries a Hands payload that the review does not show")
+        return
+    bundled = hands["package"]
+    member = "packages/" + bundled["filename"]
+    require(set(payload) == {"manifest.json", member}, "Package Hands payload does not match the reviewed Hands package")
+    require(hashlib.sha256(payload["manifest.json"]).hexdigest() == hands["manifestSha256"],
+            "Package Hands manifest does not match review")
+    try:
+        manifest = json.loads(payload["manifest.json"])
+    except ValueError as error:
+        raise ValueError("Package Hands manifest is not JSON") from error
+    record = {"name": "maslow-hands", "version": hands["version"], **bundled}
+    require(isinstance(manifest, dict) and manifest.get("schemaVersion") == 1 and manifest.get("packages") == [record],
+            "Package Hands manifest does not name the reviewed Hands package")
+    data = payload[member]
+    require(len(data) == bundled["size"] and hashlib.sha256(data).hexdigest() == bundled["sha256"],
+            "Bundled Hands package bytes do not match review")
+    with tempfile.NamedTemporaryFile(suffix=".pkg.tar.zst") as inner:
+        inner.write(data)
+        inner.flush()
+        files = regular_files(Path(inner.name), lambda name: name in {".PKGINFO", HANDS_SOURCE}, 1024**2)
+    fields: dict[str, list[str]] = {}
+    for line in files.get(".PKGINFO", b"").decode("utf-8", "replace").splitlines():
+        if " = " in line:
+            key, item = line.split(" = ", 1)
+            fields.setdefault(key, []).append(item)
+    for key, expected in (("pkgname", "maslow-hands"), ("pkgver", hands["version"]), ("arch", "any")):
+        require(fields.get(key) == [expected], f"Bundled Hands package {key} does not match review")
+    try:
+        source = json.loads(files.get(HANDS_SOURCE, b""))
+    except ValueError as error:
+        raise ValueError("Bundled Hands package has no readable source.json") from error
+    require(isinstance(source, dict) and source.get("package") == "maslow-hands" and source.get("version") == hands["version"]
+            and source.get("mode") == "pinned-archive" and source.get("reviewed") is True,
+            "Bundled Hands package was not built from the pinned reviewed archive")
+    require(source.get("sourceCommit") == hands["sourceCommit"] and source.get("archiveSha256") == hands["archiveSha256"],
+            "Bundled Hands source commit or archive does not match review")
 
 
 def load_review(path: Path, package: Path) -> dict:
@@ -106,6 +186,7 @@ def load_review(path: Path, package: Path) -> dict:
             fields.setdefault(key, []).append(item)
     for key, expected in (("pkgname", "maslow-hub"), ("pkgver", release), ("arch", "any")):
         require(fields.get(key) == [expected], f"Package {key} does not match reviewed candidate")
+    check_hands(package, value.get("hands"))
     return value
 
 
