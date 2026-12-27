@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -421,9 +422,14 @@ class CandidateTests(unittest.TestCase):
         self.assertNotIn("--env", checks)
         self.assertNotIn("--cap-add", checks)
         mounts = [checks[index + 1] for index, value in enumerate(checks) if value == "--mount"]
-        self.assertEqual(len(mounts), 2)
+        self.assertEqual(len(mounts), 3)
         self.assertTrue(all(value.endswith(",readonly") for value in mounts))
         self.assertTrue(any("dst=/inputs/source," in value for value in mounts))
+        self.assertTrue(any(value.endswith("/inputs/hands-source.tar,dst=/inputs/hands-source.tar,readonly") for value in mounts))
+        # A Hub without Hands gets no Hands archive in its test container.
+        _, _, commands = self.fake_build(hands=False)
+        checks = next(argv for argv in commands if "--inside-container-checks" in argv)
+        self.assertFalse(any("hands-source.tar" in value for value in checks))
 
     def test_container_output_is_kept_in_the_run_folder_and_named_on_failure(self):
         logs = self.root / "run"
@@ -472,6 +478,44 @@ class CandidateTests(unittest.TestCase):
             self.assertNotIn("capture_output", kwargs)  # the container's stdout carries it
         self.assertTrue((home / "hub-tests/source/tests/test_x.py").is_file())
         self.assertEqual((home / "hub-tests").stat().st_mode & 0o777, 0o700)
+
+    @unittest.skipIf(os.getuid() == 0, "needs an ordinary user")
+    def test_inside_checks_give_the_hub_the_pinned_hands_engine(self):
+        inputs, runtime_root, home = self.checks_tree()
+        (runtime_root / str(os.getuid())).mkdir(mode=0o700)
+        with tarfile.open(inputs / "hands-source.tar", "w") as archive:
+            for name in ("maslow-os/LICENSE", "maslow-os/hands/package.json", "maslow-os/hands/lib/settings.mjs", "maslow-os/other/x"):
+                info = tarfile.TarInfo(name)
+                info.size = len(name)
+                archive.addfile(info, io.BytesIO(name.encode()))
+        calls = []
+        with mock.patch.dict(os.environ, {"MASLOW_HANDS_ENGINE_SRC": "/somewhere/else"}), \
+                mock.patch.object(builder.subprocess, "run", side_effect=lambda argv, **kw: calls.append(kw["env"])), \
+                mock.patch.object(builder.os, "umask"):
+            builder.inside_container_checks(inputs, runtime_root, home)
+        engine = home / "hub-tests/hands-engine/maslow-os/hands"
+        self.assertEqual([env["MASLOW_HANDS_ENGINE_SRC"] for env in calls], [str(engine)] * 2)
+        self.assertEqual((engine / "lib/settings.mjs").read_text(), "maslow-os/hands/lib/settings.mjs")
+        self.assertFalse((home / "hub-tests/hands-engine/maslow-os/other").exists())
+        self.assertFalse((home / "hub-tests/hands-engine/maslow-os/LICENSE").exists())
+        # Without the archive an inherited value is dropped, not passed on.
+        (inputs / "hands-source.tar").unlink()
+        shutil.rmtree(home / "hub-tests")
+        calls.clear()
+        with mock.patch.dict(os.environ, {"MASLOW_HANDS_ENGINE_SRC": "/somewhere/else"}), \
+                mock.patch.object(builder.subprocess, "run", side_effect=lambda argv, **kw: calls.append(kw["env"])), \
+                mock.patch.object(builder.os, "umask"):
+            builder.inside_container_checks(inputs, runtime_root, home)
+        self.assertTrue(calls and all("MASLOW_HANDS_ENGINE_SRC" not in env for env in calls))
+
+    def test_hands_engine_needs_the_engine_and_refuses_unsafe_members(self):
+        empty = self.archive([("maslow-os/LICENSE", b"x")])
+        with self.assertRaisesRegex(builder.BuildError, "no maslow-os/hands engine"):
+            builder.hands_engine(empty, self.root / "out")
+        unsafe = self.archive([("maslow-os/hands/package.json", b"{}"), ("maslow-os/hands/escape", None)])
+        with self.assertRaises(tarfile.TarError):
+            builder.hands_engine(unsafe, self.root / "out")
+        self.assertFalse((self.root / "out/maslow-os/hands/escape").is_symlink())
 
     def test_inside_checks_refuse_root_and_a_missing_or_open_runtime_directory(self):
         inputs, runtime_root, home = self.checks_tree()

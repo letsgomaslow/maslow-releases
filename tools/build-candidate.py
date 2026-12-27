@@ -68,15 +68,28 @@ def run_logged(argv, log, label, timeout):
         raise BuildError(f"{label} timed out after {timeout} seconds; its output is in {log}") from error
 
 
-def checks_container(image, source, script, uid=BUILDER_UID):
+def checks_container(image, source, script, uid=BUILDER_UID, hands=None):
     """The Hub test container: offline, no capabilities, read-only source, and the
-    image's ordinary user with a private tmpfs runtime directory (no root)."""
+    image's ordinary user with a private tmpfs runtime directory (no root). A Hands
+    Hub also gets the pinned maslow-os archive, read-only, for its engine contract tests."""
+    mounts = ["--mount", f"type=bind,src={source},dst=/inputs/source,readonly"]
+    if hands:
+        mounts += ["--mount", f"type=bind,src={hands},dst=/inputs/hands-source.tar,readonly"]
     return ["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", f"{uid}:{uid}",
-            "--tmpfs", f"/run/user/{uid}:rw,nosuid,nodev,mode=0700,uid={uid},gid={uid}",
-            "--mount", f"type=bind,src={source},dst=/inputs/source,readonly",
+            "--tmpfs", f"/run/user/{uid}:rw,nosuid,nodev,mode=0700,uid={uid},gid={uid}", *mounts,
             "--mount", f"type=bind,src={script},dst=/build-candidate.py,readonly",
             image, "python", "/build-candidate.py", "--inside-container-checks"]
+
+
+def hands_engine(archive, output):
+    """Unpack only maslow-os/hands from the pinned archive; return the engine directory."""
+    with tarfile.open(archive) as source:
+        members = [member for member in source.getmembers() if member.name.startswith("maslow-os/hands/")]
+        if not any(member.name == "maslow-os/hands/package.json" for member in members):
+            raise BuildError("Hands archive has no maslow-os/hands engine")
+        source.extractall(output, members=members, filter="data")
+    return output / "maslow-os/hands"
 
 
 def digest(path):
@@ -286,8 +299,12 @@ def inside_container_checks(inputs=Path("/inputs"), runtime_root=Path("/run/user
     private.mkdir(mode=0o700)
     source = private / "source"
     shutil.copytree(inputs / "source", source)
-    env = {key: value for key, value in os.environ.items() if key != "TMPDIR"}
+    env = {key: value for key, value in os.environ.items() if key not in {"TMPDIR", "MASLOW_HANDS_ENGINE_SRC"}}
     env.update(HOME=str(home), USER=user.pw_name, LOGNAME=user.pw_name, XDG_RUNTIME_DIR=str(runtime))
+    # The Hub's Hands contract tests compare it with the engine it carries; given
+    # the pinned engine source they run instead of skipping.
+    if (inputs / "hands-source.tar").is_file():
+        env["MASLOW_HANDS_ENGINE_SRC"] = str(hands_engine(inputs / "hands-source.tar", private / "hands-engine"))
     os.umask(0o022)
     for argv, timeout in ((["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"], 900),
                           (["node", "tests/ui-contract-test.mjs"], 300)):
@@ -436,7 +453,7 @@ def build(args):
         run(["docker", "build", "--platform", "linux/amd64", "--iidfile", str(image_file), str(context)], timeout=1800)
         log_dir = getattr(args, "log_dir", None)
         image = image_file.read_text().strip()
-        run_logged(checks_container(image, inputs / "source", Path(__file__).resolve()),
+        run_logged(checks_container(image, inputs / "source", Path(__file__).resolve(), hands=with_hands and inputs / "hands-source.tar"),
                    log_dir and log_dir / "container-checks.log", "Hub tests in the container", 1500)
         staged = root / "output"
         staged.mkdir(mode=0o777)
