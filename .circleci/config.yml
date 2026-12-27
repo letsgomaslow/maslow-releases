@@ -1,0 +1,33 @@
+# CircleCI mirror of .github/workflows/check.yml ("Release infrastructure checks").
+# GitHub-hosted runners are not available to this org, so the same check
+# runs here. Keep the two in step: both run the unittest suite under tests/.
+#
+# The tools target Maslow OS (Arch), so the check runs in a pinned Arch image
+# like maslow-hub's, with bsdtar (libarchive) and zstd for the package checks.
+version: 2.1
+
+jobs:
+  checks:
+    docker:
+      - image: archlinux:base-20261206.0.635019
+    resource_class: medium
+    steps:
+      - run:
+          name: Toolchain
+          command: |
+            # pacman's download user and sandbox (landlock, seccomp) do not
+            # work inside CircleCI's Docker executor; plain root downloads do.
+            sed -i -e 's/^DownloadUser/#DownloadUser/' \
+              -e 's/^#DisableSandboxFilesystem/DisableSandboxFilesystem/' \
+              -e 's/^#DisableSandboxSyscalls/DisableSandboxSyscalls/' /etc/pacman.conf
+            pacman -Syu --noconfirm --needed git openssh python openssl libarchive zstd
+      - checkout
+      - run:
+          name: Release infrastructure checks
+          no_output_timeout: 10m
+          command: python3 -m unittest discover -s tests -v
+
+workflows:
+  check:
+    jobs:
+      - checks
