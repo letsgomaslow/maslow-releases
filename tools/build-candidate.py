@@ -14,10 +14,13 @@ import argparse
 import hashlib
 import json
 import os
+import pwd
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.parse import urlsplit
@@ -31,6 +34,9 @@ HANDS_RECIPE = "pkgbuilds/maslow-hands"
 HANDS_REPOSITORY = "letsgomaslow/maslow-os"
 RELEASE = r"[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*"
 MAX_PACKAGE = 1024 ** 3
+# The image's ordinary user. The Hub's tests run as this user, never root, with
+# a /run/user/<uid> runtime directory like a Maslow OS login session.
+BUILDER_UID = 1000
 
 
 class BuildError(Exception):
@@ -45,6 +51,32 @@ def run(argv, **kwargs):
     elif "stdout" in kwargs and "stderr" not in kwargs:
         kwargs["stderr"] = subprocess.PIPE
     return subprocess.run(argv, check=True, timeout=kwargs.pop("timeout", 120), **kwargs)
+
+
+def run_logged(argv, log, label, timeout):
+    """Run one container step. A local release run (log set) keeps the step's
+    combined output in its run folder so a failure can be diagnosed there; a
+    public Actions run (no log) keeps it captured, as run() does."""
+    if log is None:
+        return run(argv, timeout=timeout)
+    try:
+        with Path(log).open("wb") as stream:
+            return run(argv, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        raise BuildError(f"{label} failed with exit status {error.returncode}; its output is in {log}") from error
+    except subprocess.TimeoutExpired as error:
+        raise BuildError(f"{label} timed out after {timeout} seconds; its output is in {log}") from error
+
+
+def checks_container(image, source, script, uid=BUILDER_UID):
+    """The Hub test container: offline, no capabilities, read-only source, and the
+    image's ordinary user with a private tmpfs runtime directory (no root)."""
+    return ["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--user", f"{uid}:{uid}",
+            "--tmpfs", f"/run/user/{uid}:rw,nosuid,nodev,mode=0700,uid={uid},gid={uid}",
+            "--mount", f"type=bind,src={source},dst=/inputs/source,readonly",
+            "--mount", f"type=bind,src={script},dst=/build-candidate.py,readonly",
+            image, "python", "/build-candidate.py", "--inside-container-checks"]
 
 
 def digest(path):
@@ -233,20 +265,34 @@ def single_build(recipe, name, release):
     return packages[0]
 
 
-def inside_container_checks():
-    # Some updater-security tests deliberately exercise root-owned fixtures.
-    # Their root process sees only a read-only export and its disposable copy,
-    # with no network, credentials, Docker socket or candidate output mount.
-    # Hub's Voice-delivery checks require every ancestor of a bundle path to be
-    # root-owned and not group/world-writable, so fixtures cannot live under the
-    # world-writable /tmp. Give the root test run a private root-owned temp tree.
-    private = Path("/root/hub-tests")
+def inside_container_checks(inputs=Path("/inputs"), runtime_root=Path("/run/user"), home=None):
+    """Run the Hub's own tests the way release/check.sh runs them on Maslow OS
+    (and .circleci/arch-check.sh in this image): an ordinary user with a 0700
+    /run/user/<uid> runtime directory, its own HOME and umask 022. The Hub
+    refuses uid 0 by design, so a root run cannot pass. The process sees only a
+    read-only export and its own copy, with no network, credentials, Docker
+    socket or candidate output mount. Test output goes to the container's
+    stdout, which the host keeps in the run folder or captures."""
+    uid = os.getuid()
+    if uid == 0 or os.geteuid() == 0:
+        raise BuildError("the Hub tests must run as an ordinary user, not root")
+    user = pwd.getpwuid(uid)
+    runtime = runtime_root / str(uid)
+    info = runtime.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+        raise BuildError(f"{runtime} must be a 0700 directory owned by the test user")
+    home = Path(home or user.pw_dir)
+    private = home / "hub-tests"
     private.mkdir(mode=0o700)
     source = private / "source"
-    shutil.copytree("/inputs/source", source)
-    env = dict(os.environ, TMPDIR=str(private))
-    run(["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"], cwd=source, env=env, timeout=900)
-    run(["node", "tests/ui-contract-test.mjs"], cwd=source, env=env, timeout=300)
+    shutil.copytree(inputs / "source", source)
+    env = {key: value for key, value in os.environ.items() if key != "TMPDIR"}
+    env.update(HOME=str(home), USER=user.pw_name, LOGNAME=user.pw_name, XDG_RUNTIME_DIR=str(runtime))
+    os.umask(0o022)
+    for argv, timeout in ((["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"], 900),
+                          (["node", "tests/ui-contract-test.mjs"], 300)):
+        sys.stdout.flush()
+        subprocess.run(argv, cwd=source, env=env, check=True, timeout=timeout, stderr=subprocess.STDOUT)
 
 
 def archive_preflight(source, package, release):
@@ -383,22 +429,24 @@ def build(args):
         # The public-only Docker build context contains neither source nor key.
         context = root / "docker"
         context.mkdir()
-        (context / "Dockerfile").write_text(f"FROM {args.arch_image}\nRUN pacman -Syu --noconfirm base-devel python nodejs git openssl zstd && useradd -m builder\nUSER builder\n")
+        # The uid check is its own layer so the cached package layer stays valid.
+        (context / "Dockerfile").write_text(f"FROM {args.arch_image}\nRUN pacman -Syu --noconfirm base-devel python nodejs git openssl zstd && useradd -m builder\n"
+                                            f"RUN test \"$(id -u builder):$(id -g builder)\" = {BUILDER_UID}:{BUILDER_UID}\nUSER builder\n")
         image_file = root / "image-id"
         run(["docker", "build", "--platform", "linux/amd64", "--iidfile", str(image_file), str(context)], timeout=1800)
-        run(["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--cap-drop", "ALL",
-             "--security-opt", "no-new-privileges", "--user", "0",
-             "--mount", f"type=bind,src={inputs / 'source'},dst=/inputs/source,readonly",
-             "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/build-candidate.py,readonly",
-             image_file.read_text().strip(), "python", "/build-candidate.py", "--inside-container-checks"], timeout=1500)
+        log_dir = getattr(args, "log_dir", None)
+        image = image_file.read_text().strip()
+        run_logged(checks_container(image, inputs / "source", Path(__file__).resolve()),
+                   log_dir and log_dir / "container-checks.log", "Hub tests in the container", 1500)
         staged = root / "output"
         staged.mkdir(mode=0o777)
         staged.chmod(0o777)
-        run(["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--cap-drop", "ALL",
-             "--security-opt", "no-new-privileges", "--mount", f"type=bind,src={inputs},dst=/inputs,readonly",
-             "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/build-candidate.py,readonly",
-             "--mount", f"type=bind,src={staged},dst=/output", image_file.read_text().strip(),
-             "python", "/build-candidate.py", "--inside-container"], timeout=2400)
+        run_logged(["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--cap-drop", "ALL",
+                    "--security-opt", "no-new-privileges", "--mount", f"type=bind,src={inputs},dst=/inputs,readonly",
+                    "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/build-candidate.py,readonly",
+                    "--mount", f"type=bind,src={staged},dst=/output", image,
+                    "python", "/build-candidate.py", "--inside-container"],
+                   log_dir and log_dir / "container-build.log", "Candidate build in the container", 2400)
         result = json.loads((staged / "build-result.json").read_text())
         release = result["release"]
         if not re.fullmatch(RELEASE, release) or release.split("-", 1)[0] != result["version"]:
@@ -427,6 +475,7 @@ def main():
     for name in ("source-dir", "recipe-dir", "channel-dir", "public-key", "notes-file", "output-dir"):
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--hands-dir", type=Path, help="maslow-os checkout holding the commit the maslow-hands recipe pins")
+    parser.add_argument("--log-dir", type=Path, help="private folder for the container steps' output (local runs; never a public log)")
     for name in ("source-sha", "recipe-sha", "arch-image"):
         parser.add_argument(f"--{name}")
     args = parser.parse_args()
@@ -435,11 +484,17 @@ def main():
             inside_container_checks()
         elif args.inside_container:
             inside_container()
-        elif any(value is None for name, value in vars(args).items() if name not in {"inside_container", "inside_container_checks", "hands_dir"}):
+        elif any(value is None for name, value in vars(args).items() if name not in {"inside_container", "inside_container_checks", "hands_dir", "log_dir"}):
             parser.error("all build inputs are required")
         else:
             build(args)
     except (BuildError, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
+        # Inside a container, a failed step's captured output goes to the
+        # container's stdout, which the host keeps private (run folder or captured).
+        if (args.inside_container or args.inside_container_checks) and isinstance(error, subprocess.CalledProcessError):
+            for stream in (error.stdout, error.stderr):
+                if stream:
+                    sys.stderr.write(stream.decode(errors="replace") if isinstance(stream, bytes) else stream)
         parser.exit(1, f"Candidate build failed: {error}\n")
 
 

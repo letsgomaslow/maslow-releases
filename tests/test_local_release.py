@@ -397,6 +397,36 @@ class LocalReleaseTest(unittest.TestCase):
                 local.op_prepare(self.station, "a" * 40, recipe_sha, ["note"])
         self.assertEqual([("recipe", "locked"), ("maslow-os", "locked")], fetches)
 
+    def test_prepare_keeps_container_output_in_its_run_folder(self):
+        import contextlib
+        real_tool, seen = local.load_tool, {}
+        tool = real_tool("build-candidate")
+
+        class Stop(Exception):
+            pass
+
+        def build(args):
+            seen["args"] = args
+            raise Stop
+
+        @contextlib.contextmanager
+        def worktree(checkout, commit, work, label):
+            yield self.base / label
+
+        tool.build = build
+        with unittest.mock.patch.object(local, "load_tool", return_value=tool), \
+                unittest.mock.patch.object(local, "hands_commit", return_value=None), \
+                unittest.mock.patch.object(local, "git", return_value="commit"), \
+                unittest.mock.patch.object(self.station, "tools_commit", return_value="c" * 40), \
+                unittest.mock.patch.object(self.station, "fetch_channel", return_value="d" * 40), \
+                unittest.mock.patch.object(local, "read_channel"), \
+                unittest.mock.patch.object(local, "exact_worktree", worktree):
+            with self.assertRaises(Stop):
+                local.op_prepare(self.station, "a" * 40, "b" * 40, ["note"])
+        args = seen["args"]
+        self.assertEqual(args.log_dir, args.output_dir.parent)
+        self.assertTrue(args.log_dir.name.endswith("-prepare"))
+
     def test_configuration_accepts_an_absolute_hands_checkout_only(self):
         path = self.base / "workstation.json"
         path.write_text(json.dumps(dict(self.config, handsCheckout=str(self.base / "maslow-os"))))

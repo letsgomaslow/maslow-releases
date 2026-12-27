@@ -477,7 +477,9 @@ def op_prepare(station: Workstation, source_sha: str, recipe_sha: str, notes: li
             args = argparse.Namespace(source_dir=source, source_sha=source_sha, recipe_dir=recipe, recipe_sha=recipe_sha,
                                       channel_dir=published, public_key=trust, notes_file=notes_file,
                                       output_dir=candidate, arch_image=station.arch_image,
-                                      hands_dir=station.hands if with_hands else None)
+                                      hands_dir=station.hands if with_hands else None,
+                                      # Container test and build output stays in this private run folder.
+                                      log_dir=run)
             try:
                 builder.build(args)
             except (builder.BuildError, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:

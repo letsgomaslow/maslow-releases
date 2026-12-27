@@ -410,7 +410,91 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(builder.BuildError, "--hands-dir"):
             self.fake_build(hands=True, hands_dir=None)
 
-    def fake_build(self, hands, hands_dir="default"):
+    def test_hub_tests_run_offline_as_the_ordinary_user_with_a_runtime_directory(self):
+        output, review, commands = self.fake_build(hands=True)
+        checks = next(argv for argv in commands if "--inside-container-checks" in argv)
+        self.assertEqual(checks[checks.index("--user") + 1], "1000:1000")
+        self.assertEqual(checks[checks.index("--tmpfs") + 1], "/run/user/1000:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000")
+        self.assertEqual(checks[checks.index("--network") + 1], "none")
+        self.assertEqual(checks[checks.index("--cap-drop") + 1], "ALL")
+        self.assertEqual(checks[checks.index("--security-opt") + 1], "no-new-privileges")
+        self.assertNotIn("--env", checks)
+        self.assertNotIn("--cap-add", checks)
+        mounts = [checks[index + 1] for index, value in enumerate(checks) if value == "--mount"]
+        self.assertEqual(len(mounts), 2)
+        self.assertTrue(all(value.endswith(",readonly") for value in mounts))
+        self.assertTrue(any("dst=/inputs/source," in value for value in mounts))
+
+    def test_container_output_is_kept_in_the_run_folder_and_named_on_failure(self):
+        logs = self.root / "run"
+        logs.mkdir()
+        self.fake_build(hands=False, log_dir=logs)
+        self.assertEqual((logs / "container-checks.log").read_text(), "checks output\n")
+        self.assertEqual((logs / "container-build.log").read_text(), "build output\n")
+        with self.assertRaisesRegex(builder.BuildError, "Hub tests in the container failed with exit status 1; its output is in .*container-checks.log"):
+            self.fake_build(hands=False, log_dir=logs, checks_status=1)
+        self.assertIn("FAILED (failures=1)", (logs / "container-checks.log").read_text())
+
+    def test_without_a_log_folder_container_output_stays_captured(self):
+        _, _, commands = self.fake_build(hands=False, record_kwargs=True)
+        for argv, kwargs in commands:
+            if argv[:2] == ["docker", "run"]:
+                self.assertNotIn("stdout", kwargs)  # run() captures it
+
+    def checks_tree(self):
+        inputs, runtime_root, home = self.root / "inputs", self.root / "run-user", self.root / "home"
+        (inputs / "source/tests").mkdir(parents=True)
+        (inputs / "source/tests/test_x.py").write_text("")
+        runtime_root.mkdir()
+        home.mkdir(mode=0o700)
+        return inputs, runtime_root, home
+
+    @unittest.skipIf(os.getuid() == 0, "needs an ordinary user")
+    def test_inside_checks_run_the_hub_tests_like_release_check_sh(self):
+        inputs, runtime_root, home = self.checks_tree()
+        (runtime_root / str(os.getuid())).mkdir(mode=0o700)
+        calls = []
+        with mock.patch.dict(os.environ, {"TMPDIR": "/tmp"}), \
+                mock.patch.object(builder.subprocess, "run", side_effect=lambda argv, **kw: calls.append((argv, kw))), \
+                mock.patch.object(builder.os, "umask") as umask:
+            builder.inside_container_checks(inputs, runtime_root, home)
+        umask.assert_called_once_with(0o022)
+        self.assertEqual([argv for argv, _ in calls], [["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+                                                       ["node", "tests/ui-contract-test.mjs"]])
+        for _, kwargs in calls:
+            env = kwargs["env"]
+            self.assertEqual(env["XDG_RUNTIME_DIR"], str(runtime_root / str(os.getuid())))
+            self.assertEqual(env["HOME"], str(home))
+            self.assertEqual(env["USER"], env["LOGNAME"])
+            self.assertNotIn("TMPDIR", env)
+            self.assertEqual(kwargs["cwd"], home / "hub-tests/source")
+            self.assertTrue(kwargs["check"])
+            self.assertNotIn("capture_output", kwargs)  # the container's stdout carries it
+        self.assertTrue((home / "hub-tests/source/tests/test_x.py").is_file())
+        self.assertEqual((home / "hub-tests").stat().st_mode & 0o777, 0o700)
+
+    def test_inside_checks_refuse_root_and_a_missing_or_open_runtime_directory(self):
+        inputs, runtime_root, home = self.checks_tree()
+        with mock.patch.object(builder.subprocess, "run") as execute:
+            with mock.patch.object(builder.os, "getuid", return_value=0), self.assertRaisesRegex(builder.BuildError, "not root"):
+                builder.inside_container_checks(inputs, runtime_root, home)
+            if os.getuid() != 0:
+                with self.assertRaises(FileNotFoundError):
+                    builder.inside_container_checks(inputs, runtime_root, home)
+                (runtime_root / str(os.getuid())).mkdir(mode=0o755)
+                (runtime_root / str(os.getuid())).chmod(0o755)
+                with self.assertRaisesRegex(builder.BuildError, "0700"):
+                    builder.inside_container_checks(inputs, runtime_root, home)
+            execute.assert_not_called()
+        self.assertFalse((home / "hub-tests").exists())
+
+    def test_build_image_pins_the_builder_uid(self):
+        _, _, commands = self.fake_build(hands=False)
+        dockerfile = self.dockerfile
+        self.assertIn('RUN test "$(id -u builder):$(id -g builder)" = 1000:1000\n', dockerfile)
+        self.assertTrue(dockerfile.endswith("USER builder\n"))
+
+    def fake_build(self, hands, hands_dir="default", log_dir=None, checks_status=0, record_kwargs=False):
         donor_bytes, package_bytes = b"signed synthetic donor", b"synthetic built package"
         donor_sha = hashlib.sha256(donor_bytes).hexdigest()
         notes = self.root / "notes.json"
@@ -420,7 +504,7 @@ class CandidateTests(unittest.TestCase):
                                output_dir=output, channel_dir=self.root, public_key=self.root / "public.pem",
                                source_dir=self.root / "source", source_sha="a" * 40,
                                recipe_dir=self.root / "recipe", recipe_sha="b" * 40,
-                               hands_dir=self.root / "maslow-os" if hands_dir == "default" else hands_dir)
+                               hands_dir=self.root / "maslow-os" if hands_dir == "default" else hands_dir, log_dir=log_dir)
         hands_summary = {"version": "0.1.0-5", "sourceRepository": "letsgomaslow/maslow-os", "sourceCommit": "9" * 40,
                          "archiveSha256": "8" * 64, "manifestSha256": "7" * 64,
                          "package": {"filename": "maslow-hands-0.1.0-5-any.pkg.tar.zst", "sha256": "6" * 64, "size": 3}}
@@ -441,15 +525,24 @@ class CandidateTests(unittest.TestCase):
             target.write_bytes(donor_bytes if url.endswith("package") else b"signature")
 
         def execute(argv, **kwargs):
-            commands.append(argv)
+            commands.append((argv, kwargs) if record_kwargs else argv)
             if argv[:2] == ["docker", "build"]:
                 Path(argv[argv.index("--iidfile") + 1]).write_text("sha256:" + "e" * 64)
                 self.assertEqual({path.name for path in Path(argv[-1]).iterdir()}, {"Dockerfile"})
+                self.dockerfile = (Path(argv[-1]) / "Dockerfile").read_text()
             elif argv[:2] == ["docker", "run"]:
+                if "stdout" in kwargs:
+                    self.assertIs(kwargs["stderr"], subprocess.STDOUT)
                 if "--inside-container-checks" in argv:
-                    self.assertEqual(argv[argv.index("--user") + 1], "0")
+                    self.assertEqual(argv[argv.index("--user") + 1], "1000:1000")
                     self.assertFalse(any("dst=/output" in value for value in argv))
+                    if "stdout" in kwargs:
+                        kwargs["stdout"].write(b"checks output\n" if not checks_status else b"FAILED (failures=1)\n")
+                    if checks_status:
+                        raise subprocess.CalledProcessError(checks_status, argv)
                     return subprocess.CompletedProcess(argv, 0)
+                if "stdout" in kwargs:
+                    kwargs["stdout"].write(b"build output\n")
                 mount = next(value for value in argv if "dst=/output" in value)
                 staged = Path(mount.split("src=", 1)[1].split(",", 1)[0])
                 (staged / "maslow-hub-0.3.3-2-any.pkg.tar.zst").write_bytes(package_bytes)
