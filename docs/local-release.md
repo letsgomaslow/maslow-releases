@@ -49,6 +49,8 @@ Before packaging, `build-candidate.py` runs the Hub source's own tests (`python 
 
 `prepare` keeps each container step's output in its run folder: `container-checks.log` (the Hub tests) and `container-build.log` (makepkg, bundle and payload checks). A failure names the log. `build-candidate.py` itself writes these only with `--log-dir`; without it (the Actions workflow) the output stays captured and never reaches a public log.
 
+`prepare` stages the source, the Voice donor and the built package (about 0.5 GB each) under `$TMPDIR` (default `/tmp`). Where `/tmp` is a small or quota-limited tmpfs, the copy to the output fails with `Disk quota exceeded`; use a disk-backed temp folder: `mkdir -p -m 700 ~/.cache/maslow-release-tmp && TMPDIR=~/.cache/maslow-release-tmp python3 tools/local-release.py prepare …`.
+
 The Hub source commit you prepare must still include the test fixes on maslow-hub `hands-v2-tests` (`8e34ace`, `7d8caf9`, `30da965`). Without `8e34ace`, `test_real_unreaped_zombie_is_terminal_not_unknown_or_router_authority` needs `/usr/lib/maslow-free-ai/node/bin/node`, which the build image does not have. That is not all `prepare` needs, though: before this tool ran the tests as an ordinary user, about 370 Free AI and Voice tests failed as root in the container even with those fixes. Push the source commit to `origin` first so `prepare` can fetch it.
 
 `.github/workflows/release-hub.yml` has not been changed. It passes no `--hands-dir`, so it can still build the seed but refuses a Hands recipe.
