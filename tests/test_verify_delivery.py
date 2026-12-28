@@ -96,12 +96,14 @@ class DeliveryTests(unittest.TestCase):
 
     def test_timeout_retries_then_fails_at_deadline(self):
         with mock.patch.object(delivery, "verify_once", side_effect=subprocess.TimeoutExpired("curl", 20)) as verify:
-            with mock.patch.object(delivery.time, "monotonic", side_effect=[0, 0, 4, 5]):
-                with mock.patch.object(delivery.time, "sleep") as sleep:
-                    with self.assertRaisesRegex(delivery.VerificationError, "within 5 seconds"):
-                        delivery.confirm_delivery(self.channel, self.public, "https://example.test/staging", timeout=5)
+            # Replace the module's own clock, not the global time functions: any other thread
+            # (subprocess's wait loop, for one) would otherwise call the mocks too.
+            with mock.patch.object(delivery, "time") as clock:
+                clock.monotonic.side_effect = [0, 0, 4, 5]
+                with self.assertRaisesRegex(delivery.VerificationError, "within 5 seconds"):
+                    delivery.confirm_delivery(self.channel, self.public, "https://example.test/staging", timeout=5)
         self.assertEqual(verify.call_count, 1)
-        sleep.assert_called_once_with(1)
+        clock.sleep.assert_called_once_with(1)
 
     def test_download_is_anonymous_https_and_bounded(self):
         with mock.patch.object(delivery.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
